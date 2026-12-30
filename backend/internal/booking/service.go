@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"time"
 
 	"github.com/sherpalden/tbs/backend/internal/domain"
@@ -76,8 +77,8 @@ func (s *Service) Book(ctx context.Context, cmd BookCommand) (*domain.Booking, e
 	// ---- Phase 1: reserve inventory + persist PENDING, atomically ----
 	var replay *domain.Booking
 	err = s.store.WithTx(ctx, func(q store.Querier) error {
-		// Fast path: this key already produced a booking on an earlier request.
-		if existing, err := s.repo.FindByIdempotencyKey(ctx, q, cmd.IdempotencyKey); err != nil {
+		// Fast path: this user already produced a booking for this key.
+		if existing, err := s.repo.FindByIdempotencyKey(ctx, q, cmd.UserID, cmd.IdempotencyKey); err != nil {
 			return err
 		} else if existing != nil {
 			replay = existing
@@ -118,8 +119,17 @@ func (s *Service) Book(ctx context.Context, cmd BookCommand) (*domain.Booking, e
 
 	switch {
 	case errors.Is(err, errDuplicateKey):
-		// Lost the race; by now the winner's booking is committed and visible.
-		return s.repo.FindByIdempotencyKey(ctx, s.store.Pool, cmd.IdempotencyKey)
+		// Lost the race; by now the winner's booking (same user + key) is
+		// committed and visible.
+		existing, ferr := s.repo.FindByIdempotencyKey(ctx, s.store.Pool, cmd.UserID, cmd.IdempotencyKey)
+		if ferr != nil {
+			return nil, ferr
+		}
+		if existing == nil {
+			// Shouldn't happen: the unique violation implies a committed row.
+			return nil, fmt.Errorf("idempotency conflict but no booking found for key %q", cmd.IdempotencyKey)
+		}
+		return existing, nil
 	case err != nil:
 		return nil, err
 	}

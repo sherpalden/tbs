@@ -12,8 +12,8 @@ import (
 // controls. Comments note only what a signature can't: error and ordering
 // semantics.
 type Repository interface {
-	// Returns (nil, nil) when the key is unknown.
-	FindByIdempotencyKey(ctx context.Context, q store.Querier, key string) (*domain.Booking, error)
+	// Returns (nil, nil) when the (user, key) pair is unknown.
+	FindByIdempotencyKey(ctx context.Context, q store.Querier, userID, key string) (*domain.Booking, error)
 	// ErrEventNotFound if the event is unknown.
 	GetEvent(ctx context.Context, q store.Querier, eventID string) (domain.Event, error)
 	// ok is false when any tier is short, in which case nothing is reserved.
@@ -33,12 +33,12 @@ type PostgresRepository struct{}
 
 func NewRepository() *PostgresRepository { return &PostgresRepository{} }
 
-func (PostgresRepository) FindByIdempotencyKey(ctx context.Context, q store.Querier, key string) (*domain.Booking, error) {
+func (PostgresRepository) FindByIdempotencyKey(ctx context.Context, q store.Querier, userID, key string) (*domain.Booking, error) {
 	var b domain.Booking
 	err := q.QueryRow(ctx,
 		`SELECT id, event_id, user_id, status, total_cents, COALESCE(payment_ref, ''), COALESCE(failure_reason, ''), created_at
 		   FROM bookings
-		  WHERE idempotency_key = $1`, key,
+		  WHERE user_id = $1 AND idempotency_key = $2`, userID, key,
 	).Scan(&b.ID, &b.EventID, &b.UserID, &b.Status, &b.TotalCents, &b.PaymentRef, &b.FailureReason, &b.CreatedAt)
 	if store.IsNotFound(err) {
 		return nil, nil
@@ -164,7 +164,7 @@ func (PostgresRepository) Get(ctx context.Context, q store.Querier, id string) (
 	}
 
 	rows, err := q.Query(ctx,
-		`SELECT tier, quantity FROM booking_items WHERE booking_id = $1`, id)
+		`SELECT tier, quantity FROM booking_items WHERE booking_id = $1 ORDER BY tier`, id)
 	if err != nil {
 		return nil, err
 	}
@@ -210,8 +210,7 @@ func (PostgresRepository) ListByUser(ctx context.Context, q store.Querier, userI
 		if err := rows.Scan(&b.ID, &b.EventID, &b.UserID, &b.Status, &b.TotalCents, &b.PaymentRef, &b.FailureReason, &b.CreatedAt); err != nil {
 			return nil, err
 		}
-		stored := b
-		byID[b.ID] = &stored
+		byID[b.ID] = &b
 		order = append(order, b.ID)
 	}
 	if err := rows.Err(); err != nil {

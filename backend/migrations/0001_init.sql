@@ -41,13 +41,13 @@ CREATE TABLE bookings (
     created_at      TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
--- Browse a user's bookings.
-CREATE INDEX bookings_user_id ON bookings (user_id);
-
--- Makes bookings idempotent: a retried request with the same key cannot create a
--- second booking. Concurrent inserts race here and exactly one wins; the loser
--- is turned into a safe replay in the repository.
-CREATE UNIQUE INDEX bookings_idempotency_key ON bookings (idempotency_key);
+-- Idempotency is scoped PER USER: a retried request (same user + key) cannot
+-- create a second booking, but two different users may independently pick the
+-- same key without colliding. Concurrent inserts race here and exactly one wins;
+-- the loser is turned into a safe replay in the repository. The leading user_id
+-- column also serves "browse a user's bookings" lookups, so no separate user_id
+-- index is needed.
+CREATE UNIQUE INDEX bookings_user_idempotency_key ON bookings (user_id, idempotency_key);
 
 CREATE TABLE booking_items (
     booking_id       TEXT    NOT NULL REFERENCES bookings (id),
