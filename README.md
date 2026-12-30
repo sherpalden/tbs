@@ -1,1 +1,238 @@
-Welcome to ticket booking system
+# Ticket Booking System
+
+An end-to-end concert ticket booking app. Users browse events, see live
+availability per tier, and book tickets. The core design goal is **correctness
+under concurrency** — a ticket is never sold twice.
+
+> **Status:** backend implemented (Go + Postgres). Frontend (React + TypeScript)
+> is scaffolded separately and consumes the API below.
+
+## Assumptions
+
+- **Multiple events, shared catalog.** Many events; all offer the same three
+  tiers at the same prices (below). Only quantity varies per event.
+- **Finite, enforced inventory.** Every `(event, tier)` stores a `capacity`
+  (configured total) and a live `available` counter; `sold = capacity -
+  available`. Both are strictly enforced in the database — this is what the
+  no-double-booking guarantee protects.
+- **Sales deadline per event.** Each event has a `sales_deadline`; bookings are
+  accepted only before it.
+- **Mocked users, no auth.** No user management or login, per the brief. A
+  booking is attributed to a client-supplied `X-User-Id` header — the stand-in
+  for the principal an auth middleware would inject.
+- **Simulated payments.** No real provider; success/failure is simulated behind
+  a swappable gateway interface.
+
+## Tiers & Pricing
+
+| Tier      | Price |
+| --------- | ----- |
+| VIP       | $100  |
+| Front Row | $50   |
+| GA        | $10   |
+
+Fixed global catalog, displayed in USD. `internal/domain` is the single source
+of truth for the tier set and prices; other layers delegate to it.
+
+## Stack
+
+| Layer    | Choice                                  |
+| -------- | --------------------------------------- |
+| Frontend | React + TypeScript (Vite)               |
+| Backend  | Go, standard-library `net/http` router  |
+| Store    | PostgreSQL (via `pgx`)                   |
+| Run      | Docker Compose                          |
+
+`net/http` (Go 1.22+ method/path patterns) over a framework: four routes don't
+justify the dependency, and the stdlib router covers method + path params.
+
+## Running Locally
+
+**Prerequisites:** Docker + Docker Compose.
+
+```bash
+docker compose up --build        # starts Postgres + backend
+```
+
+- API: http://localhost:8080
+- The backend **applies migrations and seed data on startup**, so the API is
+  ready once the container is up. Health check: `GET /healthz`.
+
+### Backend only, against a local Postgres
+
+```bash
+docker compose up -d db                      # just Postgres
+cd backend
+DATABASE_URL="postgres://postgres:postgres@localhost:5432/tbs?sslmode=disable" \
+  go run ./cmd/server
+```
+
+### Try it
+
+```bash
+curl localhost:8080/api/events
+curl localhost:8080/api/events/evt_aurora/tiers
+
+# Book 2 VIP + 4 GA. X-User-Id is the mocked user; Idempotency-Key makes the
+# request safe to retry.
+curl -X POST localhost:8080/api/bookings \
+  -H 'Content-Type: application/json' \
+  -H 'X-User-Id: user-42' \
+  -H 'Idempotency-Key: demo-123' \
+  -d '{"eventId":"evt_aurora","items":[{"tier":"VIP","quantity":2},{"tier":"GA","quantity":4}]}'
+```
+
+## API
+
+| Method | Path                     | Description                               |
+| ------ | ------------------------ | ----------------------------------------- |
+| GET    | `/api/events`            | List events (with sales deadline)         |
+| GET    | `/api/events/{id}/tiers` | Tier catalog + live availability          |
+| POST   | `/api/bookings`          | Book 1+ tickets across one or more tiers  |
+| GET    | `/api/bookings/{id}`     | Fetch a booking's status                  |
+
+`POST /api/bookings` requires an `Idempotency-Key` header and an `X-User-Id`
+header (the mocked user). Status codes:
+`201` booked · `402` payment declined · `409` sold out · `410` sales closed ·
+`404` unknown event/booking · `400` invalid request.
+
+## Architecture
+
+Packages are grouped **by domain, not by technical layer**, and split along axes
+of independent change — the read path (`catalog`) and the write path (`booking`)
+evolve and scale differently, so they're separate units, each owning its own
+service + repository.
+
+```
+backend/
+├── cmd/server/        # composition root: load config, open pool, migrate, wire, serve
+├── internal/
+│   ├── domain/        # entities + pure rules — the shared vocabulary (LEAF: no internal imports)
+│   ├── config/        # env -> Config
+│   ├── store/         # pool, Querier, WithTx, migrations runner
+│   ├── catalog/       # read path:  service + repository
+│   ├── booking/       # write path: service + repository + payment port  ← critical section
+│   ├── payment/       # mock gateway (adapter implementing booking's port)
+│   └── httpapi/       # router, middleware, handlers + DTOs (the HTTP adapter)
+└── migrations/        # versioned SQL, embedded and applied on startup
+```
+
+**The one rule that keeps it honest:** dependencies point *inward* toward
+`domain`; `domain` imports nothing internal, so it can't be in an import cycle.
+Entities are shared across the booking and catalog packages, so they live in this
+one leaf package rather than being scattered.
+
+A few deliberate choices:
+
+- **The service owns the transaction boundary**, not the repository. Repositories
+  take a `store.Querier` (satisfied by both the pool and a `pgx.Tx`), so the
+  service composes several repository calls inside one `WithTx` and makes them
+  atomic. This is the mechanism behind no-double-booking.
+- **Payment is a port + adapter.** `booking` defines the `PaymentGateway`
+  interface it needs; `internal/payment` implements it; `main` injects it. The
+  domain stays transport- and provider-agnostic.
+- **`httpapi` is one package, not split per domain.** The HTTP contract
+  (routing, middleware, error envelope, DTO conventions) changes along the
+  *transport* axis and moves together — so it's one cohesive adapter exposing a
+  single `NewRouter` constructor. Handlers never carry business logic.
+
+## No Double-Booking (Concurrency)
+
+Inventory is the single source of truth, guarded at the database level. Each
+booking's reservation runs in **one transaction**, issuing a **guarded atomic
+decrement** per tier (`internal/booking/repository.go`):
+
+```sql
+UPDATE event_inventory
+SET    available = available - $qty
+WHERE  event_id = $eventId AND tier = $tier
+AND    available >= $qty;   -- the guard: never oversell
+```
+
+- The `UPDATE` takes a **row lock**, so concurrent bookings of the same
+  event-tier are serialized by Postgres — no read-then-write (TOCTOU) race.
+- The `available >= $qty` guard means an unsatisfiable booking matches **0 rows**
+  → the whole transaction rolls back → `409 Conflict`. Orders are all-or-nothing
+  across tiers.
+- A `CHECK (available >= 0)` constraint is a hard backstop even against buggy
+  code.
+- The **sales-deadline check runs inside the same transaction**, so a booking
+  can't slip past the boundary.
+- **Idempotency:** a unique index on `idempotency_key` makes retries safe. A
+  racing duplicate loses the insert and is turned into a replay of the winner's
+  booking rather than a second booking or a double charge.
+
+> We deliberately do **not** pre-check availability as validation — that's the
+> double-booking race in disguise. The atomic decrement *is* the check.
+
+## Booking Flow (Saga)
+
+Payment is an external call, so it must not run inside the DB transaction (that
+would pin the inventory row lock for the provider's full latency, wrecking
+throughput). The booking is a small saga (`internal/booking/service.go`):
+
+1. **Reserve (tx):** guarded decrement per tier + deadline check + persist a
+   `PENDING` booking.
+2. **Pay (no tx):** charge the gateway, passing the idempotency key through so a
+   retry can't double-charge.
+3. **Settle (tx):** `CONFIRMED`, or on decline `FAILED` **+ release** the held
+   inventory (compensation).
+
+## Validation
+
+Two kinds, two layers — *shape at the edge, semantics in the core*:
+
+- **Input validation** (`httpapi`): a `Validate()` method on the request DTO —
+  required fields, `quantity >= 1`, known tiers (delegated to `domain.ParseTier`
+  so the tier set isn't duplicated), no duplicate tiers → `400`.
+- **Business/stateful validation** (`booking` + `domain`): event exists, before
+  deadline, enough inventory, per-order cap. Pure invariants are re-asserted in
+  `domain.NewBooking` as defense in depth, since the service isn't only reached
+  via HTTP.
+
+## Failure Modes
+
+If payment times out, the charge outcome is unknown — we may or may not have been
+charged. The booking is left `PENDING` rather than guessed at. In production a
+**reconciler** (or provider webhook, keyed by the idempotency key) would settle
+`PENDING` bookings and release stuck inventory. That path is noted in the service
+code; the mock gateway is deterministic so the demo exercises only the clear
+approved/declined cases.
+
+## Non-Functional Design (at scale)
+
+Targets below aren't implemented — this describes how the design reaches them for
+~1M DAU / ~50k peak concurrent.
+
+- **Availability (99.99%).** Stateless API behind a load balancer across multiple
+  AZs; Postgres primary + synchronous standby with automated failover;
+  multi-region active-passive closes the rest. No in-process state, so instances
+  are freely replaceable.
+- **Performance (booking p95 < 500ms).** The booking path is one short
+  transaction with a single indexed `UPDATE` per tier — no scans, no long locks.
+  Availability reads are cache/replica-served (short TTL, tolerant of brief
+  staleness); writes stay on the primary. PgBouncer bounds DB concurrency.
+- **Spikes.** API tier autoscales horizontally; for very hot events a virtual
+  waiting room / queue smooths the thundering herd so the booking path sees
+  bounded concurrency. Timeouts and backpressure isolate failures.
+
+## Trade-offs & Decisions
+
+- **Postgres over in-memory** — row locks + durability for free, exactly what
+  correct booking needs.
+- **Guarded atomic decrement** over `SELECT … FOR UPDATE` then update — fewer
+  round-trips and the guard expresses the invariant directly; simpler than an
+  optimistic version column for the same safety.
+- **Idempotency keys** over dedup-by-payload — explicit, retry-safe, standard for
+  payment-adjacent flows.
+- **Saga over one big transaction** — you can't hold a DB transaction across an
+  external payment call; reserve/settle with compensation is the correct shape.
+- **Shared tier catalog, per-event inventory** — tiers/prices are fixed, so
+  they're a domain constant; only quantity is persisted, per `(event, tier)`.
+- **Simulated payments** keep the focus on the inventory/consistency problem.
+
+## Testing
+
+Focus is the concurrency invariant: concurrent-booking tests assert total sold
+never exceeds inventory, plus unit tests for domain invariants, idempotency, and
+the decline/compensation path. (Comprehensive coverage is a bonus per the brief.)
