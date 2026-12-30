@@ -9,13 +9,35 @@ import (
 	"github.com/sherpalden/tbs/backend/migrations"
 )
 
+// migrationLockID is an arbitrary application-specific key for the advisory lock
+// that serializes migrations across instances.
+const migrationLockID = 827_413
+
 // Migrate applies any not-yet-applied SQL migrations in filename order, each
 // exactly once, tracked in a schema_migrations table. It's intentionally tiny:
 // enough for this project without pulling in a migration framework.
 //
 // Migrations are applied on server startup so a fresh `docker compose up` comes
 // up with the schema and seed data already in place.
+//
+// A session advisory lock serializes concurrent instances: the README's
+// deployment model boots several stateless API instances at once, and they'd
+// otherwise race to apply the same migration. The lock lives on one dedicated
+// connection (so the matching unlock runs on the same session); other instances
+// block here, then find everything already applied.
 func Migrate(ctx context.Context, s *Store) error {
+	conn, err := s.Pool.Acquire(ctx)
+	if err != nil {
+		return err
+	}
+	defer conn.Release()
+	if _, err := conn.Exec(ctx, `SELECT pg_advisory_lock($1)`, migrationLockID); err != nil {
+		return fmt.Errorf("acquire migration lock: %w", err)
+	}
+	// Unlock on a background context so it still runs if ctx is cancelled; the
+	// lock would otherwise linger on the pooled connection.
+	defer conn.Exec(context.Background(), `SELECT pg_advisory_unlock($1)`, migrationLockID)
+
 	if _, err := s.Pool.Exec(ctx,
 		`CREATE TABLE IF NOT EXISTS schema_migrations (version TEXT PRIMARY KEY)`); err != nil {
 		return fmt.Errorf("create schema_migrations: %w", err)
