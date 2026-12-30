@@ -585,11 +585,23 @@ code {
   font-size: 13.5px;
 }
 
+.result__reason {
+  margin: 8px 0 0;
+  font-size: 13.5px;
+  color: var(--fail);
+}
+
 .result__items {
   margin: 10px 0 0;
   padding-left: 18px;
   color: var(--text);
   font-size: 14px;
+}
+
+.booking-card__reason {
+  margin: 6px 0 0;
+  font-size: 12.5px;
+  color: var(--fail);
 }
 
 /* ---------- Booking list ---------- */

@@ -32,6 +32,7 @@ export interface Booking {
   status: BookingStatus
   totalCents: number
   paymentRef?: string
+  failureReason?: string
   createdAt: string
   items: BookingItem[]
 }

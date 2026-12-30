@@ -20,6 +20,9 @@ export function BookingCard({ booking, eventName }: { booking: Booking; eventNam
         <p className="booking-card__items">
           {booking.items.map((i) => `${i.quantity}× ${tierLabel(i.tier)}`).join('  ·  ')}
         </p>
+        {booking.status === 'FAILED' && booking.failureReason && (
+          <p className="booking-card__reason">{booking.failureReason}</p>
+        )}
         <p className="booking-card__meta">
           <code>{booking.id}</code> · {formatDate(booking.createdAt)}
         </p>

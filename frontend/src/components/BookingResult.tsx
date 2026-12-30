@@ -19,6 +19,9 @@ export function BookingResult({ booking, onDismiss }: { booking: Booking; onDism
       <p className="result__meta">
         <code>{booking.id}</code> · {formatUsd(booking.totalCents)}
       </p>
+      {!confirmed && booking.failureReason && (
+        <p className="result__reason">{booking.failureReason}</p>
+      )}
       <ul className="result__items">
         {booking.items.map((item) => (
           <li key={item.tier}>
