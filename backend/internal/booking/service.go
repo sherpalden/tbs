@@ -1,0 +1,183 @@
+package booking
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"time"
+
+	"github.com/sherpalden/tbs/backend/internal/domain"
+	"github.com/sherpalden/tbs/backend/internal/store"
+)
+
+// errDuplicateKey is an internal signal that a concurrent request with the same
+// idempotency key won the insert race. It never leaves this package.
+var errDuplicateKey = errors.New("duplicate idempotency key")
+
+// BookCommand is the validated intent to book, handed to the service by the
+// handler. Shape validation (quantities, known tiers, non-empty) has already
+// run at the HTTP edge; the service re-asserts invariants via domain.NewBooking.
+type BookCommand struct {
+	EventID        string
+	UserID         string
+	Items          []domain.BookingItem
+	IdempotencyKey string
+}
+
+// Service is the write path. It owns the booking transaction boundary and the
+// reserve -> pay -> settle saga.
+type Service struct {
+	store   *store.Store
+	repo    Repository
+	payment PaymentGateway
+	now     func() time.Time
+	newID   func() string
+}
+
+// Option customises a Service (used by tests to inject a clock / id generator).
+type Option func(*Service)
+
+func WithClock(now func() time.Time) Option  { return func(s *Service) { s.now = now } }
+func WithIDGenerator(g func() string) Option { return func(s *Service) { s.newID = g } }
+
+func NewService(s *store.Store, repo Repository, pg PaymentGateway, opts ...Option) *Service {
+	svc := &Service{store: s, repo: repo, payment: pg, now: time.Now, newID: randomID}
+	for _, o := range opts {
+		o(svc)
+	}
+	return svc
+}
+
+// Book places a booking. It runs as a saga because payment is an external call
+// that must not happen while a DB transaction (and the inventory row lock) is
+// held:
+//
+//  1. Reserve  (tx):     guarded decrement per tier + persist PENDING booking.
+//  2. Pay      (no tx):  charge the gateway, idempotently.
+//  3. Settle   (tx):     CONFIRMED, or FAILED + release the held inventory.
+//
+// A declined payment is a normal outcome: Book returns the FAILED booking and a
+// nil error. Non-nil errors are genuine failures (sold out, sales closed, event
+// missing, gateway/DB error).
+func (s *Service) Book(ctx context.Context, cmd BookCommand) (*domain.Booking, error) {
+	if cmd.IdempotencyKey == "" {
+		return nil, domain.ErrMissingIdempotencyKey
+	}
+	now := s.now()
+
+	// Build and validate the order as a domain invariant (defense in depth):
+	// known tiers, quantity >= 1, no duplicate tiers, within the per-order cap.
+	bk, err := domain.NewBooking(s.newID(), cmd.EventID, cmd.UserID, cmd.Items, now)
+	if err != nil {
+		return nil, err
+	}
+
+	// ---- Phase 1: reserve inventory + persist PENDING, atomically ----
+	var replay *domain.Booking
+	err = s.store.WithTx(ctx, func(q store.Querier) error {
+		// Fast path: this key already produced a booking on an earlier request.
+		if existing, err := s.repo.FindByIdempotencyKey(ctx, q, cmd.IdempotencyKey); err != nil {
+			return err
+		} else if existing != nil {
+			replay = existing
+			return nil
+		}
+
+		// Event must exist and still be selling. Checked INSIDE the tx so a
+		// booking can't slip past the deadline on the boundary.
+		ev, err := s.repo.GetEvent(ctx, q, cmd.EventID)
+		if err != nil {
+			return err
+		}
+		if !ev.SalesOpen(now) {
+			return domain.ErrSalesClosed
+		}
+
+		// Guarded decrement per tier. All items share this one transaction, so
+		// the order is all-or-nothing: if any tier is short, the whole tx rolls
+		// back and the earlier decrements are undone automatically.
+		for _, it := range bk.Items {
+			ok, err := s.repo.Reserve(ctx, q, cmd.EventID, it.Tier, it.Quantity)
+			if err != nil {
+				return err
+			}
+			if !ok {
+				return domain.ErrSoldOut
+			}
+		}
+
+		// Persist PENDING. If a concurrent request with the SAME key inserted
+		// first, the unique index rejects us; roll back (releasing what we just
+		// reserved) and treat it as a replay below.
+		if err := s.repo.InsertBooking(ctx, q, bk, cmd.IdempotencyKey); err != nil {
+			if store.IsUniqueViolation(err) {
+				return errDuplicateKey
+			}
+			return err
+		}
+		return nil
+	})
+
+	switch {
+	case errors.Is(err, errDuplicateKey):
+		// Lost the race; by now the winner's booking is committed and visible.
+		return s.repo.FindByIdempotencyKey(ctx, s.store.Pool, cmd.IdempotencyKey)
+	case err != nil:
+		return nil, err
+	}
+	if replay != nil {
+		// NOTE: a replay of a still-PENDING booking is the saga's in-doubt case
+		// (crashed between pay and settle). A reconciler would resolve it; here
+		// we return it as-is. See README "Failure modes".
+		return replay, nil
+	}
+
+	// ---- Phase 2: charge the provider, holding NO transaction ----
+	// Doing this inside the reserve tx would pin the inventory row lock for the
+	// provider's full latency, serialising every buyer of that tier.
+	result, err := s.payment.Charge(ctx, cmd.IdempotencyKey, bk.Total())
+	if err != nil {
+		// Outcome unknown (e.g. timeout): leave the booking PENDING for
+		// reconciliation rather than guessing whether money moved.
+		return bk, err
+	}
+
+	// ---- Phase 3: settle in a short transaction ----
+	if result.Status == domain.PaymentApproved {
+		if err := s.store.WithTx(ctx, func(q store.Querier) error {
+			return s.repo.UpdateStatus(ctx, q, bk.ID, domain.BookingConfirmed, result.Ref)
+		}); err != nil {
+			return nil, err
+		}
+		bk.Status = domain.BookingConfirmed
+		bk.PaymentRef = result.Ref
+		return bk, nil
+	}
+
+	// Declined: release the reserved inventory and mark FAILED, atomically.
+	if err := s.store.WithTx(ctx, func(q store.Querier) error {
+		for _, it := range bk.Items {
+			if err := s.repo.Release(ctx, q, cmd.EventID, it.Tier, it.Quantity); err != nil {
+				return err
+			}
+		}
+		return s.repo.UpdateStatus(ctx, q, bk.ID, domain.BookingFailed, "")
+	}); err != nil {
+		return nil, err
+	}
+	bk.Status = domain.BookingFailed
+	return bk, nil
+}
+
+// Get returns a booking (with its items) by id.
+func (s *Service) Get(ctx context.Context, id string) (*domain.Booking, error) {
+	return s.repo.Get(ctx, s.store.Pool, id)
+}
+
+// randomID generates a collision-resistant booking id.
+func randomID() string {
+	var b [12]byte
+	_, _ = rand.Read(b[:])
+	return "bk_" + hex.EncodeToString(b[:])
+}
