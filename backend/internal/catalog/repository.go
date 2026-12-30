@@ -7,8 +7,15 @@ import (
 	"github.com/sherpalden/tbs/backend/internal/store"
 )
 
-// PostgresRepository implements Repository against Postgres. Methods take a
-// store.Querier so they work on the pool or inside a transaction.
+// Repository is the persistence contract for the catalog. Methods take a
+// store.Querier so they run on the pool or inside a transaction.
+type Repository interface {
+	ListEvents(ctx context.Context, q store.Querier) ([]domain.Event, error)
+	GetEvent(ctx context.Context, q store.Querier, eventID string) (domain.Event, error)
+	TierAvailability(ctx context.Context, q store.Querier, eventID string) ([]domain.TierAvailability, error)
+}
+
+// PostgresRepository implements Repository against Postgres.
 type PostgresRepository struct{}
 
 func NewRepository() *PostgresRepository { return &PostgresRepository{} }

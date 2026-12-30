@@ -7,18 +7,7 @@ import (
 	"github.com/sherpalden/tbs/backend/internal/store"
 )
 
-// Repository is defined here, at the consumer, so the service depends on an
-// interface it owns ("accept interfaces, return structs"). The concrete
-// Postgres implementation lives in repository.go.
-type Repository interface {
-	ListEvents(ctx context.Context, q store.Querier) ([]domain.Event, error)
-	GetEvent(ctx context.Context, q store.Querier, eventID string) (domain.Event, error)
-	TierAvailability(ctx context.Context, q store.Querier, eventID string) ([]domain.TierAvailability, error)
-}
-
-// Service is the read path: events and per-event availability. It's read-only
-// and tolerant of brief staleness, which is what makes it cache- and
-// replica-friendly at scale (see README).
+// Service is the catalog read path: events and per-event tier availability.
 type Service struct {
 	store *store.Store
 	repo  Repository

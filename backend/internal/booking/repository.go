@@ -7,30 +7,24 @@ import (
 	"github.com/sherpalden/tbs/backend/internal/store"
 )
 
-// Repository is the persistence port for bookings, defined at the consumer.
-// Every method takes a store.Querier so the service can compose them inside one
-// transaction.
+// Repository is the persistence contract for bookings. Methods take a
+// store.Querier so they run on the pool or inside a transaction the service
+// controls. Comments note only what a signature can't: error and ordering
+// semantics.
 type Repository interface {
-	// FindByIdempotencyKey returns a prior booking for the key, or nil.
+	// Returns (nil, nil) when the key is unknown.
 	FindByIdempotencyKey(ctx context.Context, q store.Querier, key string) (*domain.Booking, error)
-	// GetEvent loads an event (for the deadline check). ErrEventNotFound if absent.
+	// ErrEventNotFound if the event is unknown.
 	GetEvent(ctx context.Context, q store.Querier, eventID string) (domain.Event, error)
-	// Reserve atomically decrements availability for every tier in the order in a
-	// single guarded statement, returning false if any tier is short. This is the
-	// no-double-booking guard.
+	// ok is false when any tier is short, in which case nothing is reserved.
 	Reserve(ctx context.Context, q store.Querier, eventID string, items []domain.BookingItem) (ok bool, err error)
-	// Release gives inventory back for every tier (compensation when payment fails).
 	Release(ctx context.Context, q store.Querier, eventID string, items []domain.BookingItem) error
-	// InsertBooking persists a PENDING booking and its items. Returns a unique
-	// violation (see store.IsUniqueViolation) if the idempotency key is taken.
+	// Unique violation (store.IsUniqueViolation) if idemKey is already used.
 	InsertBooking(ctx context.Context, q store.Querier, b *domain.Booking, idemKey string) error
-	// Settle moves the booking to CONFIRMED (with a payment ref) or FAILED (with
-	// a failure reason). The unused field is passed empty.
 	Settle(ctx context.Context, q store.Querier, id string, status domain.BookingStatus, paymentRef, failureReason string) error
-	// Get loads a booking with its items. ErrBookingNotFound if absent.
+	// ErrBookingNotFound if the id is unknown.
 	Get(ctx context.Context, q store.Querier, id string) (*domain.Booking, error)
-	// ListByUser returns a user's bookings (newest first), optionally filtered to
-	// the given statuses (empty = all), each with its items.
+	// Newest first; empty statuses means all.
 	ListByUser(ctx context.Context, q store.Querier, userID string, statuses []domain.BookingStatus) ([]domain.Booking, error)
 }
 

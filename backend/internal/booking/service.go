@@ -25,7 +25,7 @@ type BookCommand struct {
 	IdempotencyKey string
 }
 
-// Service is the write path. It owns the booking transaction boundary and the
+// Service is the booking write path: it owns the transaction boundary and the
 // reserve -> pay -> settle saga.
 type Service struct {
 	store   *store.Store
