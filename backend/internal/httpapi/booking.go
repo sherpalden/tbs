@@ -66,9 +66,11 @@ type bookingResponse struct {
 }
 
 func (h *bookingHandler) create(w http.ResponseWriter, r *http.Request) {
+	// Cap the request body; a booking payload is tiny, so 1 MiB is generous.
+	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
 	var req bookRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeError(w, errBadRequest("invalid JSON body"))
+		writeError(w, errBadRequest("invalid or oversized JSON body"))
 		return
 	}
 	if err := req.Validate(); err != nil {

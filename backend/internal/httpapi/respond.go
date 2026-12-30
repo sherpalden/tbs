@@ -35,6 +35,7 @@ func writeError(w http.ResponseWriter, err error) {
 		errors.Is(err, domain.ErrNoItems),
 		errors.Is(err, domain.ErrDuplicateTier),
 		errors.Is(err, domain.ErrTooManyTickets),
+		errors.Is(err, domain.ErrMissingUser),
 		errors.Is(err, domain.ErrMissingIdempotencyKey):
 		status = http.StatusBadRequest
 	case errors.Is(err, domain.ErrEventNotFound),

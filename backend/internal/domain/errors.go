@@ -19,7 +19,6 @@ var (
 	ErrSoldOut         = errors.New("insufficient inventory")
 
 	ErrMissingIdempotencyKey = errors.New("idempotency key is required")
-	ErrPaymentDeclined       = errors.New("payment declined")
 )
 
 // MaxTicketsPerOrder caps a single booking to curb abuse. This is a business

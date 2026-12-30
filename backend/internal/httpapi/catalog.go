@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"net/http"
+	"time"
 
 	"github.com/sherpalden/tbs/backend/internal/catalog"
 	"github.com/sherpalden/tbs/backend/internal/domain"
@@ -67,7 +68,7 @@ func toEventResponse(e domain.Event) eventResponse {
 		ID:            e.ID,
 		Name:          e.Name,
 		Venue:         e.Venue,
-		StartsAt:      e.StartsAt.Format("2006-01-02T15:04:05Z07:00"),
-		SalesDeadline: e.SalesDeadline.Format("2006-01-02T15:04:05Z07:00"),
+		StartsAt:      e.StartsAt.Format(time.RFC3339),
+		SalesDeadline: e.SalesDeadline.Format(time.RFC3339),
 	}
 }
