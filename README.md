@@ -4,8 +4,8 @@ An end-to-end concert ticket booking app. Users browse events, see live
 availability per tier, and book tickets. The core design goal is **correctness
 under concurrency** — a ticket is never sold twice.
 
-> **Status:** backend implemented (Go + Postgres). Frontend (React + TypeScript)
-> is scaffolded separately and consumes the API below.
+> **Status:** backend (Go + Postgres) and frontend (React + TypeScript + Vite)
+> both implemented.
 
 ## Assumptions
 
@@ -50,6 +50,8 @@ justify the dependency, and the stdlib router covers method + path params.
 
 **Prerequisites:** Docker + Docker Compose.
 
+**1. Backend + database** (Docker):
+
 ```bash
 docker compose up --build        # starts Postgres + backend
 ```
@@ -57,6 +59,18 @@ docker compose up --build        # starts Postgres + backend
 - API: http://localhost:8080
 - The backend **applies migrations and seed data on startup**, so the API is
   ready once the container is up. Health check: `GET /healthz`.
+
+**2. Frontend** (Vite dev server):
+
+```bash
+cd frontend
+npm install
+npm run dev                      # http://localhost:5173
+```
+
+The dev server proxies `/api` to the backend on :8080, so the UI uses clean
+same-origin URLs with no CORS. Switch the active mocked user from the header to
+place bookings as different people.
 
 ### Backend only, against a local Postgres
 
@@ -86,10 +100,15 @@ curl -X POST localhost:8080/api/bookings \
 
 | Method | Path                     | Description                               |
 | ------ | ------------------------ | ----------------------------------------- |
-| GET    | `/api/events`            | List events (with sales deadline)         |
-| GET    | `/api/events/{id}/tiers` | Tier catalog + live availability          |
-| POST   | `/api/bookings`          | Book 1+ tickets across one or more tiers  |
-| GET    | `/api/bookings/{id}`     | Fetch a booking's status                  |
+| GET    | `/api/events`            | List events (with sales deadline)             |
+| GET    | `/api/events/{id}/tiers` | Tier catalog + live availability              |
+| POST   | `/api/bookings`          | Book 1+ tickets across one or more tiers      |
+| GET    | `/api/bookings`          | The current user's bookings (`?status=`)      |
+| GET    | `/api/bookings/{id}`     | Fetch a booking's status                      |
+
+`GET /api/bookings` requires the `X-User-Id` header and returns that user's
+bookings, newest first. `?status=` accepts `active` (default — not failed),
+`all`, `confirmed`, `pending`, or `failed`.
 
 `POST /api/bookings` requires an `Idempotency-Key` header and an `X-User-Id`
 header (the mocked user). Status codes:
@@ -135,6 +154,33 @@ A few deliberate choices:
   (routing, middleware, error envelope, DTO conventions) changes along the
   *transport* axis and moves together — so it's one cohesive adapter exposing a
   single `NewRouter` constructor. Handlers never carry business logic.
+
+## Frontend
+
+React + TypeScript (Vite), organized by concern and kept dependency-light — the
+only runtime dependency beyond React is TanStack Query.
+
+```
+frontend/src/
+├── api/        # typed client + DTO types mirroring the backend contract
+├── hooks/      # React Query hooks (events, tiers, book mutation)
+├── user/       # mocked-user context (switch between preset users)
+├── lib/        # formatting helpers (money, dates, tier labels)
+├── components/ # presentational + container components
+└── index.css   # one design-token stylesheet
+```
+
+- **Server state via React Query** — declarative fetching/caching; after a
+  booking, the tier query is invalidated so availability updates immediately.
+- **Typed API client** — a single `api` module; DTO types mirror the backend, so
+  contract drift surfaces at compile time.
+- **Mocked users** — a header switcher sends `X-User-Id`; booking as two
+  different users demonstrates the no-double-booking scenario live.
+- **Two views** — browse/book events, and **My bookings** (defaults to active;
+  toggle to all) scoped to the selected user and refreshed after each booking.
+- **UX** — per-tier availability bars, quantity steppers bounded by live
+  availability and the per-order cap, and clear sold-out / sales-closed /
+  payment-declined states.
 
 ## No Double-Booking (Concurrency)
 

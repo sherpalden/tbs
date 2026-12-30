@@ -1,4 +1,6 @@
-# Brings up Postgres and the backend. The frontend is added here once scaffolded.
+# Brings up Postgres and the backend. The frontend (Vite) runs via `npm run dev`
+# and proxies /api to the backend — see frontend/README-less note in the root
+# README's "Running Locally".
 services:
   db:
     image: postgres:16-alpine
