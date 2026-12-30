@@ -43,8 +43,8 @@ of truth for the tier set and prices; other layers delegate to it.
 | Store    | PostgreSQL (via `pgx`)                   |
 | Run      | Docker Compose                          |
 
-`net/http` (Go 1.22+ method/path patterns) over a framework: four routes don't
-justify the dependency, and the stdlib router covers method + path params.
+`net/http` (Go 1.22+ method/path patterns) over a framework: a handful of routes
+don't justify the dependency, and the stdlib router covers method + path params.
 
 ## Running Locally
 
@@ -185,27 +185,34 @@ frontend/src/
 ## No Double-Booking (Concurrency)
 
 Inventory is the single source of truth, guarded at the database level. Each
-booking's reservation runs in **one transaction**, issuing a **guarded atomic
-decrement** per tier (`internal/booking/repository.go`):
+booking's reservation runs in **one transaction**, issuing a **single guarded
+decrement** that covers every tier in the order
+(`internal/booking/repository.go`):
 
 ```sql
-UPDATE event_inventory
-SET    available = available - $qty
-WHERE  event_id = $eventId AND tier = $tier
-AND    available >= $qty;   -- the guard: never oversell
+UPDATE event_inventory ei
+SET    available = ei.available - d.qty
+FROM   unnest($2::text[], $3::int[]) AS d(tier, qty)
+WHERE  ei.event_id = $1
+  AND  ei.tier = d.tier
+  AND  ei.available >= d.qty;   -- the guard: never oversell
 ```
 
-- The `UPDATE` takes a **row lock**, so concurrent bookings of the same
-  event-tier are serialized by Postgres — no read-then-write (TOCTOU) race.
-- The `available >= $qty` guard means an unsatisfiable booking matches **0 rows**
-  → the whole transaction rolls back → `409 Conflict`. Orders are all-or-nothing
-  across tiers.
-- A `CHECK (available >= 0)` constraint is a hard backstop even against buggy
-  code.
+- The `UPDATE` takes **row locks** on the matched inventory rows, so concurrent
+  bookings of the same event-tier are serialized by Postgres — no read-then-write
+  (TOCTOU) race. One statement also locks rows in a consistent order, avoiding
+  the deadlock a per-tier loop could hit.
+- The `available >= d.qty` guard means a short tier simply doesn't match; when
+  fewer rows are updated than items requested, the reservation is rejected, the
+  transaction rolls back, and the API returns `409 Conflict`. Orders are
+  all-or-nothing across tiers.
+- A `CHECK (available >= 0 AND available <= capacity)` constraint is a hard
+  backstop even against buggy code.
 - The **sales-deadline check runs inside the same transaction**, so a booking
   can't slip past the boundary.
-- **Idempotency:** a unique index on `idempotency_key` makes retries safe. A
-  racing duplicate loses the insert and is turned into a replay of the winner's
+- **Idempotency:** a unique index on `(user_id, idempotency_key)` makes retries
+  safe and scopes keys per user — two users may pick the same key independently. A
+  racing duplicate loses the insert and is turned into a replay of that user's own
   booking rather than a second booking or a double charge.
 
 > We deliberately do **not** pre-check availability as validation — that's the
@@ -217,8 +224,8 @@ Payment is an external call, so it must not run inside the DB transaction (that
 would pin the inventory row lock for the provider's full latency, wrecking
 throughput). The booking is a small saga (`internal/booking/service.go`):
 
-1. **Reserve (tx):** guarded decrement per tier + deadline check + persist a
-   `PENDING` booking.
+1. **Reserve (tx):** a single guarded decrement covering all tiers + deadline
+   check + persist a `PENDING` booking.
 2. **Pay (no tx):** charge the gateway, passing the idempotency key through so a
    retry can't double-charge.
 3. **Settle (tx):** `CONFIRMED`, or on decline `FAILED` **+ release** the held
@@ -271,7 +278,8 @@ Targets below aren't implemented — this describes how the design reaches them 
   multi-region active-passive closes the rest. No in-process state, so instances
   are freely replaceable.
 - **Performance (booking p95 < 500ms).** The booking path is one short
-  transaction with a single indexed `UPDATE` per tier — no scans, no long locks.
+  transaction with a single indexed `UPDATE` for the whole order — no scans, no
+  long locks.
   Availability reads are cache/replica-served (short TTL, tolerant of brief
   staleness); writes stay on the primary. PgBouncer bounds DB concurrency.
 - **Spikes.** API tier autoscales horizontally; for very hot events a virtual
@@ -295,6 +303,13 @@ Targets below aren't implemented — this describes how the design reaches them 
 
 ## Testing
 
-Focus is the concurrency invariant: concurrent-booking tests assert total sold
-never exceeds inventory, plus unit tests for domain invariants, idempotency, and
-the decline/compensation path. (Comprehensive coverage is a bonus per the brief.)
+Automated Go tests aren't included yet (comprehensive testing is a bonus per the
+brief). The concurrency invariant has instead been verified by driving the live
+API with concurrent-request scripts — firing many simultaneous bookings at a tier
+whose capacity is smaller than demand and confirming total sold never exceeds
+inventory, plus checks that idempotency holds (same user + key → one booking) and
+that a declined payment releases its reserved inventory.
+
+The intended next step is to land these as `go test` cases: a concurrency test
+over the guarded decrement, unit tests for the `domain.NewBooking` invariants, and
+the idempotency race.
