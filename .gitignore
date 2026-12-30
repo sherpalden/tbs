@@ -1,0 +1,19 @@
+# Go
+/backend/server
+/backend/bin/
+*.test
+*.out
+
+# Node / frontend
+node_modules/
+dist/
+.env
+.env.local
+
+# Editor / OS
+.DS_Store
+.idea/
+.vscode/
+
+# Assignment brief (not part of the deliverable)
+techKraft-assignment.pdf
