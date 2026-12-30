@@ -240,12 +240,26 @@ Two kinds, two layers — *shape at the edge, semantics in the core*:
 
 ## Failure Modes
 
-If payment times out, the charge outcome is unknown — we may or may not have been
-charged. The booking is left `PENDING` rather than guessed at. In production a
-**reconciler** (or provider webhook, keyed by the idempotency key) would settle
-`PENDING` bookings and release stuck inventory. That path is noted in the service
-code; the mock gateway is deterministic so the demo exercises only the clear
-approved/declined cases.
+The payment gateway is an external service, so a call can fail with an **unknown
+outcome** (e.g. a timeout) — we genuinely cannot tell whether the charge
+succeeded or failed. Guessing either way is unsafe: assume success and we may
+hand out tickets never paid for; assume failure and release inventory for a
+charge that actually went through. So the booking is deliberately left `PENDING`,
+with its inventory still reserved — correctness over a convenient guess.
+
+The cost of that choice is a **reservation that stays held** until something
+resolves it. For this exercise we stop there intentionally; the proper resolution
+belongs to the scaled design above:
+
+- A **reconciler** (or a provider webhook), keyed by the idempotency key, queries
+  the gateway for the true charge status and then settles the booking —
+  `CONFIRMED`, or `FAILED` with the inventory released.
+- Reservations carry an expiry so a never-resolved `PENDING` is swept back into
+  availability after a grace period.
+
+The mock gateway is deterministic, so the demo only exercises the clear
+approved/declined paths; the in-doubt `PENDING` case is designed for, not
+simulated.
 
 ## Non-Functional Design (at scale)
 
