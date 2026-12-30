@@ -8,9 +8,13 @@ const (
 	PaymentDeclined PaymentStatus = "DECLINED"
 )
 
-// ChargeResult is what a payment gateway returns. Ref is the provider's
-// reference for the charge (stored on the booking for reconciliation).
+// ChargeResult is what a payment gateway returns.
+//   - Ref is the provider's reference for an approved charge (stored for
+//     reconciliation).
+//   - Reason is a human-readable decline reason, set when Status is
+//     PaymentDeclined (stored on the booking so failures are explainable).
 type ChargeResult struct {
 	Status PaymentStatus
 	Ref    string
+	Reason string
 }

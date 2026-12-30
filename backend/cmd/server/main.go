@@ -45,7 +45,7 @@ func run() error {
 
 	// Wire dependencies: store -> repositories -> services -> handlers.
 	catalogSvc := catalog.NewService(st, catalog.NewRepository())
-	bookingSvc := booking.NewService(st, booking.NewRepository(), payment.NewMock())
+	bookingSvc := booking.NewService(st, booking.NewRepository(), payment.NewMock(cfg.PaymentDeclineOverCents))
 	router := httpapi.NewRouter(catalogSvc, bookingSvc)
 
 	srv := &http.Server{

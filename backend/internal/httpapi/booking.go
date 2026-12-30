@@ -54,14 +54,15 @@ func (r bookRequest) Validate() error {
 }
 
 type bookingResponse struct {
-	ID         string        `json:"id"`
-	EventID    string        `json:"eventId"`
-	UserID     string        `json:"userId"`
-	Status     string        `json:"status"`
-	TotalCents int64         `json:"totalCents"`
-	PaymentRef string        `json:"paymentRef,omitempty"`
-	CreatedAt  string        `json:"createdAt"`
-	Items      []bookItemDTO `json:"items,omitempty"`
+	ID            string        `json:"id"`
+	EventID       string        `json:"eventId"`
+	UserID        string        `json:"userId"`
+	Status        string        `json:"status"`
+	TotalCents    int64         `json:"totalCents"`
+	PaymentRef    string        `json:"paymentRef,omitempty"`
+	FailureReason string        `json:"failureReason,omitempty"`
+	CreatedAt     string        `json:"createdAt"`
+	Items         []bookItemDTO `json:"items,omitempty"`
 }
 
 func (h *bookingHandler) create(w http.ResponseWriter, r *http.Request) {
@@ -174,13 +175,14 @@ func toBookingResponse(b *domain.Booking) bookingResponse {
 		items = append(items, bookItemDTO{Tier: string(it.Tier), Quantity: it.Quantity})
 	}
 	return bookingResponse{
-		ID:         b.ID,
-		EventID:    b.EventID,
-		UserID:     b.UserID,
-		Status:     string(b.Status),
-		TotalCents: b.TotalCents,
-		PaymentRef: b.PaymentRef,
-		CreatedAt:  b.CreatedAt.Format(time.RFC3339),
-		Items:      items,
+		ID:            b.ID,
+		EventID:       b.EventID,
+		UserID:        b.UserID,
+		Status:        string(b.Status),
+		TotalCents:    b.TotalCents,
+		PaymentRef:    b.PaymentRef,
+		FailureReason: b.FailureReason,
+		CreatedAt:     b.CreatedAt.Format(time.RFC3339),
+		Items:         items,
 	}
 }

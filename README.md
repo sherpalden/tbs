@@ -222,7 +222,9 @@ throughput). The booking is a small saga (`internal/booking/service.go`):
 2. **Pay (no tx):** charge the gateway, passing the idempotency key through so a
    retry can't double-charge.
 3. **Settle (tx):** `CONFIRMED`, or on decline `FAILED` **+ release** the held
-   inventory (compensation).
+   inventory (compensation). A decline records a `failure_reason` on the booking
+   so failures are explainable (surfaced in the API and UI). The mock's decline
+   threshold is configurable via `PAYMENT_DECLINE_OVER_CENTS` to exercise this.
 
 ## Validation
 

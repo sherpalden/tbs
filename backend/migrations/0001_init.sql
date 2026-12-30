@@ -35,7 +35,8 @@ CREATE TABLE bookings (
     user_id         TEXT        NOT NULL,
     status          TEXT        NOT NULL CHECK (status IN ('PENDING', 'CONFIRMED', 'FAILED')),
     total_cents     BIGINT      NOT NULL CHECK (total_cents >= 0),
-    payment_ref     TEXT,
+    payment_ref     TEXT,       -- set when CONFIRMED (provider charge reference)
+    failure_reason  TEXT,       -- set when FAILED (why the payment was declined)
     idempotency_key TEXT        NOT NULL,
     created_at      TIMESTAMPTZ NOT NULL DEFAULT now()
 );

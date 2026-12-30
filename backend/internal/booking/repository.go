@@ -23,8 +23,9 @@ type Repository interface {
 	// InsertBooking persists a PENDING booking and its items. Returns a unique
 	// violation (see store.IsUniqueViolation) if the idempotency key is taken.
 	InsertBooking(ctx context.Context, q store.Querier, b *domain.Booking, idemKey string) error
-	// UpdateStatus settles the booking (CONFIRMED/FAILED) and records payment ref.
-	UpdateStatus(ctx context.Context, q store.Querier, id string, status domain.BookingStatus, paymentRef string) error
+	// Settle moves the booking to CONFIRMED (with a payment ref) or FAILED (with
+	// a failure reason). The unused field is passed empty.
+	Settle(ctx context.Context, q store.Querier, id string, status domain.BookingStatus, paymentRef, failureReason string) error
 	// Get loads a booking with its items. ErrBookingNotFound if absent.
 	Get(ctx context.Context, q store.Querier, id string) (*domain.Booking, error)
 	// ListByUser returns a user's bookings (newest first), optionally filtered to
@@ -40,10 +41,10 @@ func NewRepository() *PostgresRepository { return &PostgresRepository{} }
 func (PostgresRepository) FindByIdempotencyKey(ctx context.Context, q store.Querier, key string) (*domain.Booking, error) {
 	var b domain.Booking
 	err := q.QueryRow(ctx,
-		`SELECT id, event_id, user_id, status, total_cents, COALESCE(payment_ref, ''), created_at
+		`SELECT id, event_id, user_id, status, total_cents, COALESCE(payment_ref, ''), COALESCE(failure_reason, ''), created_at
 		   FROM bookings
 		  WHERE idempotency_key = $1`, key,
-	).Scan(&b.ID, &b.EventID, &b.UserID, &b.Status, &b.TotalCents, &b.PaymentRef, &b.CreatedAt)
+	).Scan(&b.ID, &b.EventID, &b.UserID, &b.Status, &b.TotalCents, &b.PaymentRef, &b.FailureReason, &b.CreatedAt)
 	if store.IsNotFound(err) {
 		return nil, nil
 	}
@@ -115,19 +116,19 @@ func (PostgresRepository) InsertBooking(ctx context.Context, q store.Querier, b 
 	return nil
 }
 
-func (PostgresRepository) UpdateStatus(ctx context.Context, q store.Querier, id string, status domain.BookingStatus, paymentRef string) error {
+func (PostgresRepository) Settle(ctx context.Context, q store.Querier, id string, status domain.BookingStatus, paymentRef, failureReason string) error {
 	_, err := q.Exec(ctx,
-		`UPDATE bookings SET status = $2, payment_ref = $3 WHERE id = $1`,
-		id, status, paymentRef)
+		`UPDATE bookings SET status = $2, payment_ref = $3, failure_reason = $4 WHERE id = $1`,
+		id, status, paymentRef, failureReason)
 	return err
 }
 
 func (PostgresRepository) Get(ctx context.Context, q store.Querier, id string) (*domain.Booking, error) {
 	var b domain.Booking
 	err := q.QueryRow(ctx,
-		`SELECT id, event_id, user_id, status, total_cents, COALESCE(payment_ref, ''), created_at
+		`SELECT id, event_id, user_id, status, total_cents, COALESCE(payment_ref, ''), COALESCE(failure_reason, ''), created_at
 		   FROM bookings WHERE id = $1`, id,
-	).Scan(&b.ID, &b.EventID, &b.UserID, &b.Status, &b.TotalCents, &b.PaymentRef, &b.CreatedAt)
+	).Scan(&b.ID, &b.EventID, &b.UserID, &b.Status, &b.TotalCents, &b.PaymentRef, &b.FailureReason, &b.CreatedAt)
 	if store.IsNotFound(err) {
 		return nil, domain.ErrBookingNotFound
 	}
@@ -155,7 +156,7 @@ func (PostgresRepository) Get(ctx context.Context, q store.Querier, id string) (
 
 func (PostgresRepository) ListByUser(ctx context.Context, q store.Querier, userID string, statuses []domain.BookingStatus) ([]domain.Booking, error) {
 	// Build the query: always filter by user; optionally by status.
-	sql := `SELECT id, event_id, user_id, status, total_cents, COALESCE(payment_ref, ''), created_at
+	sql := `SELECT id, event_id, user_id, status, total_cents, COALESCE(payment_ref, ''), COALESCE(failure_reason, ''), created_at
 	          FROM bookings
 	         WHERE user_id = $1`
 	args := []any{userID}
@@ -179,7 +180,7 @@ func (PostgresRepository) ListByUser(ctx context.Context, q store.Querier, userI
 	order := make([]string, 0)
 	for rows.Next() {
 		var b domain.Booking
-		if err := rows.Scan(&b.ID, &b.EventID, &b.UserID, &b.Status, &b.TotalCents, &b.PaymentRef, &b.CreatedAt); err != nil {
+		if err := rows.Scan(&b.ID, &b.EventID, &b.UserID, &b.Status, &b.TotalCents, &b.PaymentRef, &b.FailureReason, &b.CreatedAt); err != nil {
 			return nil, err
 		}
 		stored := b

@@ -42,14 +42,15 @@ func (i BookingItem) SubtotalCents() int64 {
 // Booking is a purchase of one or more tier lines for a single event, attributed
 // to a (mocked) user.
 type Booking struct {
-	ID         string
-	EventID    string
-	UserID     string
-	Items      []BookingItem
-	Status     BookingStatus
-	TotalCents int64
-	PaymentRef string
-	CreatedAt  time.Time
+	ID            string
+	EventID       string
+	UserID        string
+	Items         []BookingItem
+	Status        BookingStatus
+	TotalCents    int64
+	PaymentRef    string
+	FailureReason string // set when Status is FAILED
+	CreatedAt     time.Time
 }
 
 // NewBooking constructs a PENDING booking after validating the whole order as an

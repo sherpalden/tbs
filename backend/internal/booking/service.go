@@ -146,7 +146,7 @@ func (s *Service) Book(ctx context.Context, cmd BookCommand) (*domain.Booking, e
 	// ---- Phase 3: settle in a short transaction ----
 	if result.Status == domain.PaymentApproved {
 		if err := s.store.WithTx(ctx, func(q store.Querier) error {
-			return s.repo.UpdateStatus(ctx, q, bk.ID, domain.BookingConfirmed, result.Ref)
+			return s.repo.Settle(ctx, q, bk.ID, domain.BookingConfirmed, result.Ref, "")
 		}); err != nil {
 			return nil, err
 		}
@@ -155,18 +155,20 @@ func (s *Service) Book(ctx context.Context, cmd BookCommand) (*domain.Booking, e
 		return bk, nil
 	}
 
-	// Declined: release the reserved inventory and mark FAILED, atomically.
+	// Declined: release the reserved inventory and mark FAILED (recording why),
+	// atomically.
 	if err := s.store.WithTx(ctx, func(q store.Querier) error {
 		for _, it := range bk.Items {
 			if err := s.repo.Release(ctx, q, cmd.EventID, it.Tier, it.Quantity); err != nil {
 				return err
 			}
 		}
-		return s.repo.UpdateStatus(ctx, q, bk.ID, domain.BookingFailed, "")
+		return s.repo.Settle(ctx, q, bk.ID, domain.BookingFailed, "", result.Reason)
 	}); err != nil {
 		return nil, err
 	}
 	bk.Status = domain.BookingFailed
+	bk.FailureReason = result.Reason
 	return bk, nil
 }
 
