@@ -94,17 +94,14 @@ func (s *Service) Book(ctx context.Context, cmd BookCommand) (*domain.Booking, e
 			return domain.ErrSalesClosed
 		}
 
-		// Guarded decrement per tier. All items share this one transaction, so
-		// the order is all-or-nothing: if any tier is short, the whole tx rolls
-		// back and the earlier decrements are undone automatically.
-		for _, it := range bk.Items {
-			ok, err := s.repo.Reserve(ctx, q, cmd.EventID, it.Tier, it.Quantity)
-			if err != nil {
-				return err
-			}
-			if !ok {
-				return domain.ErrSoldOut
-			}
+		// Guarded decrement for all tiers in one statement. If any tier is short,
+		// Reserve returns false and we roll back the whole tx — all-or-nothing.
+		ok, err := s.repo.Reserve(ctx, q, cmd.EventID, bk.Items)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return domain.ErrSoldOut
 		}
 
 		// Persist PENDING. If a concurrent request with the SAME key inserted
@@ -158,10 +155,8 @@ func (s *Service) Book(ctx context.Context, cmd BookCommand) (*domain.Booking, e
 	// Declined: release the reserved inventory and mark FAILED (recording why),
 	// atomically.
 	if err := s.store.WithTx(ctx, func(q store.Querier) error {
-		for _, it := range bk.Items {
-			if err := s.repo.Release(ctx, q, cmd.EventID, it.Tier, it.Quantity); err != nil {
-				return err
-			}
+		if err := s.repo.Release(ctx, q, cmd.EventID, bk.Items); err != nil {
+			return err
 		}
 		return s.repo.Settle(ctx, q, bk.ID, domain.BookingFailed, "", result.Reason)
 	}); err != nil {

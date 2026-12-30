@@ -15,11 +15,12 @@ type Repository interface {
 	FindByIdempotencyKey(ctx context.Context, q store.Querier, key string) (*domain.Booking, error)
 	// GetEvent loads an event (for the deadline check). ErrEventNotFound if absent.
 	GetEvent(ctx context.Context, q store.Querier, eventID string) (domain.Event, error)
-	// Reserve atomically decrements availability for one tier, returning false
-	// if there isn't enough. This is the no-double-booking guard.
-	Reserve(ctx context.Context, q store.Querier, eventID string, tier domain.Tier, qty int) (ok bool, err error)
-	// Release gives inventory back (compensation when payment fails).
-	Release(ctx context.Context, q store.Querier, eventID string, tier domain.Tier, qty int) error
+	// Reserve atomically decrements availability for every tier in the order in a
+	// single guarded statement, returning false if any tier is short. This is the
+	// no-double-booking guard.
+	Reserve(ctx context.Context, q store.Querier, eventID string, items []domain.BookingItem) (ok bool, err error)
+	// Release gives inventory back for every tier (compensation when payment fails).
+	Release(ctx context.Context, q store.Querier, eventID string, items []domain.BookingItem) error
 	// InsertBooking persists a PENDING booking and its items. Returns a unique
 	// violation (see store.IsUniqueViolation) if the idempotency key is taken.
 	InsertBooking(ctx context.Context, q store.Querier, b *domain.Booking, idemKey string) error
@@ -66,54 +67,86 @@ func (PostgresRepository) GetEvent(ctx context.Context, q store.Querier, eventID
 	return e, err
 }
 
-// Reserve is the heart of no-double-booking.
+// Reserve is the heart of no-double-booking. It decrements availability for
+// EVERY tier in the order in a single guarded UPDATE.
 //
-// The guarded atomic decrement does the check and the write in one statement:
-// the `available >= $3` predicate means a request that can't be fully satisfied
-// matches zero rows and changes nothing. The UPDATE also takes a row lock on the
-// (event, tier) row, so concurrent reservations of the same tier are serialized
-// by Postgres — no read-then-write race, no overselling.
-func (PostgresRepository) Reserve(ctx context.Context, q store.Querier, eventID string, tier domain.Tier, qty int) (bool, error) {
+// The `available >= d.qty` predicate is the per-row guard: a tier that can't be
+// satisfied simply doesn't match, so it isn't decremented. Reserve returns false
+// when fewer rows matched than items requested (at least one tier was short); the
+// caller then rolls back the surrounding transaction, undoing any tiers that did
+// decrement — all-or-nothing.
+//
+// Doing it in ONE statement (not a per-tier loop) also avoids a deadlock:
+// Postgres locks the matched rows in one consistent order for every caller, so
+// two concurrent bookings with overlapping tiers can't lock them in opposing
+// orders. Relies on the order having no duplicate tiers (domain.NewBooking
+// guarantees this).
+func (PostgresRepository) Reserve(ctx context.Context, q store.Querier, eventID string, items []domain.BookingItem) (bool, error) {
+	tiers, qtys := tierQtyArrays(items)
 	tag, err := q.Exec(ctx,
-		`UPDATE event_inventory
-		    SET available = available - $3
-		  WHERE event_id = $1
-		    AND tier = $2
-		    AND available >= $3`, // the guard: never oversell
-		eventID, string(tier), qty)
+		`UPDATE event_inventory ei
+		    SET available = ei.available - d.qty
+		   FROM unnest($2::text[], $3::int[]) AS d(tier, qty)
+		  WHERE ei.event_id = $1
+		    AND ei.tier = d.tier
+		    AND ei.available >= d.qty`, // the guard: never oversell
+		eventID, tiers, qtys)
 	if err != nil {
 		return false, err
 	}
-	return tag.RowsAffected() == 1, nil
+	return int(tag.RowsAffected()) == len(items), nil
 }
 
-func (PostgresRepository) Release(ctx context.Context, q store.Querier, eventID string, tier domain.Tier, qty int) error {
+// Release returns inventory for every tier in the order in one UPDATE
+// (compensation when payment is declined).
+func (PostgresRepository) Release(ctx context.Context, q store.Querier, eventID string, items []domain.BookingItem) error {
+	tiers, qtys := tierQtyArrays(items)
 	_, err := q.Exec(ctx,
-		`UPDATE event_inventory
-		    SET available = available + $3
-		  WHERE event_id = $1 AND tier = $2`,
-		eventID, string(tier), qty)
+		`UPDATE event_inventory ei
+		    SET available = ei.available + d.qty
+		   FROM unnest($2::text[], $3::int[]) AS d(tier, qty)
+		  WHERE ei.event_id = $1 AND ei.tier = d.tier`,
+		eventID, tiers, qtys)
 	return err
 }
 
+// InsertBooking persists the PENDING booking and all its items in a SINGLE
+// statement (a writable CTE). Being one statement, it is atomic on its own: even
+// a caller that passes the pool instead of a transaction cannot leave a booking
+// without its items. Returns a unique violation (store.IsUniqueViolation) if the
+// idempotency key is already taken.
 func (PostgresRepository) InsertBooking(ctx context.Context, q store.Querier, b *domain.Booking, idemKey string) error {
-	if _, err := q.Exec(ctx,
-		`INSERT INTO bookings (id, event_id, user_id, status, total_cents, idempotency_key, created_at)
-		 VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+	tiers := make([]string, len(b.Items))
+	qtys := make([]int32, len(b.Items))
+	prices := make([]int64, len(b.Items))
+	for i, it := range b.Items {
+		tiers[i] = string(it.Tier)
+		qtys[i] = int32(it.Quantity)
+		prices[i] = it.Tier.PriceCents()
+	}
+	_, err := q.Exec(ctx,
+		`WITH new_booking AS (
+		     INSERT INTO bookings (id, event_id, user_id, status, total_cents, idempotency_key, created_at)
+		     VALUES ($1, $2, $3, $4, $5, $6, $7)
+		     RETURNING id
+		 )
+		 INSERT INTO booking_items (booking_id, tier, quantity, unit_price_cents)
+		 SELECT nb.id, t.tier, t.qty, t.price
+		   FROM new_booking nb, unnest($8::text[], $9::int[], $10::bigint[]) AS t(tier, qty, price)`,
 		b.ID, b.EventID, b.UserID, b.Status, b.TotalCents, idemKey, b.CreatedAt,
-	); err != nil {
-		return err
+		tiers, qtys, prices)
+	return err
+}
+
+// tierQtyArrays splits booking items into parallel arrays for unnest().
+func tierQtyArrays(items []domain.BookingItem) ([]string, []int32) {
+	tiers := make([]string, len(items))
+	qtys := make([]int32, len(items))
+	for i, it := range items {
+		tiers[i] = string(it.Tier)
+		qtys[i] = int32(it.Quantity)
 	}
-	for _, it := range b.Items {
-		if _, err := q.Exec(ctx,
-			`INSERT INTO booking_items (booking_id, tier, quantity, unit_price_cents)
-			 VALUES ($1, $2, $3, $4)`,
-			b.ID, string(it.Tier), it.Quantity, it.Tier.PriceCents(),
-		); err != nil {
-			return err
-		}
-	}
-	return nil
+	return tiers, qtys
 }
 
 func (PostgresRepository) Settle(ctx context.Context, q store.Querier, id string, status domain.BookingStatus, paymentRef, failureReason string) error {
