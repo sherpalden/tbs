@@ -3,6 +3,8 @@ package httpapi
 import (
 	"encoding/json"
 	"net/http"
+	"strings"
+	"time"
 
 	"github.com/sherpalden/tbs/backend/internal/booking"
 	"github.com/sherpalden/tbs/backend/internal/domain"
@@ -58,6 +60,7 @@ type bookingResponse struct {
 	Status     string        `json:"status"`
 	TotalCents int64         `json:"totalCents"`
 	PaymentRef string        `json:"paymentRef,omitempty"`
+	CreatedAt  string        `json:"createdAt"`
 	Items      []bookItemDTO `json:"items,omitempty"`
 }
 
@@ -121,6 +124,50 @@ func (h *bookingHandler) get(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, toBookingResponse(bk))
 }
 
+// list returns the current (mocked) user's bookings. Defaults to "active"
+// (CONFIRMED + PENDING); ?status=all|confirmed|pending|failed overrides.
+func (h *bookingHandler) list(w http.ResponseWriter, r *http.Request) {
+	userID := r.Header.Get("X-User-Id")
+	if userID == "" {
+		writeError(w, errBadRequest("X-User-Id header is required"))
+		return
+	}
+	statuses, err := parseStatusFilter(r.URL.Query().Get("status"))
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	bookings, err := h.svc.ListByUser(r.Context(), userID, statuses)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	out := make([]bookingResponse, 0, len(bookings))
+	for i := range bookings {
+		out = append(out, toBookingResponse(&bookings[i]))
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+// parseStatusFilter maps the ?status= query value to concrete statuses.
+// "active" (the default) means anything not failed.
+func parseStatusFilter(raw string) ([]domain.BookingStatus, error) {
+	switch strings.ToLower(raw) {
+	case "", "active":
+		return []domain.BookingStatus{domain.BookingConfirmed, domain.BookingPending}, nil
+	case "all":
+		return nil, nil
+	case "confirmed":
+		return []domain.BookingStatus{domain.BookingConfirmed}, nil
+	case "pending":
+		return []domain.BookingStatus{domain.BookingPending}, nil
+	case "failed":
+		return []domain.BookingStatus{domain.BookingFailed}, nil
+	default:
+		return nil, errBadRequest("invalid status filter: " + raw)
+	}
+}
+
 func toBookingResponse(b *domain.Booking) bookingResponse {
 	items := make([]bookItemDTO, 0, len(b.Items))
 	for _, it := range b.Items {
@@ -133,6 +180,7 @@ func toBookingResponse(b *domain.Booking) bookingResponse {
 		Status:     string(b.Status),
 		TotalCents: b.TotalCents,
 		PaymentRef: b.PaymentRef,
+		CreatedAt:  b.CreatedAt.Format(time.RFC3339),
 		Items:      items,
 	}
 }

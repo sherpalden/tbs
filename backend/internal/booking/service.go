@@ -175,6 +175,11 @@ func (s *Service) Get(ctx context.Context, id string) (*domain.Booking, error) {
 	return s.repo.Get(ctx, s.store.Pool, id)
 }
 
+// ListByUser returns a user's bookings, optionally filtered by status.
+func (s *Service) ListByUser(ctx context.Context, userID string, statuses []domain.BookingStatus) ([]domain.Booking, error) {
+	return s.repo.ListByUser(ctx, s.store.Pool, userID, statuses)
+}
+
 // randomID generates a collision-resistant booking id.
 func randomID() string {
 	var b [12]byte

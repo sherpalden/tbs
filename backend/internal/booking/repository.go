@@ -27,6 +27,9 @@ type Repository interface {
 	UpdateStatus(ctx context.Context, q store.Querier, id string, status domain.BookingStatus, paymentRef string) error
 	// Get loads a booking with its items. ErrBookingNotFound if absent.
 	Get(ctx context.Context, q store.Querier, id string) (*domain.Booking, error)
+	// ListByUser returns a user's bookings (newest first), optionally filtered to
+	// the given statuses (empty = all), each with its items.
+	ListByUser(ctx context.Context, q store.Querier, userID string, statuses []domain.BookingStatus) ([]domain.Booking, error)
 }
 
 // PostgresRepository implements Repository against Postgres.
@@ -148,4 +151,72 @@ func (PostgresRepository) Get(ctx context.Context, q store.Querier, id string) (
 		b.Items = append(b.Items, it)
 	}
 	return &b, rows.Err()
+}
+
+func (PostgresRepository) ListByUser(ctx context.Context, q store.Querier, userID string, statuses []domain.BookingStatus) ([]domain.Booking, error) {
+	// Build the query: always filter by user; optionally by status.
+	sql := `SELECT id, event_id, user_id, status, total_cents, COALESCE(payment_ref, ''), created_at
+	          FROM bookings
+	         WHERE user_id = $1`
+	args := []any{userID}
+	if len(statuses) > 0 {
+		ss := make([]string, len(statuses))
+		for i, s := range statuses {
+			ss[i] = string(s)
+		}
+		sql += ` AND status = ANY($2)`
+		args = append(args, ss)
+	}
+	sql += ` ORDER BY created_at DESC`
+
+	rows, err := q.Query(ctx, sql, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	byID := make(map[string]*domain.Booking)
+	order := make([]string, 0)
+	for rows.Next() {
+		var b domain.Booking
+		if err := rows.Scan(&b.ID, &b.EventID, &b.UserID, &b.Status, &b.TotalCents, &b.PaymentRef, &b.CreatedAt); err != nil {
+			return nil, err
+		}
+		stored := b
+		byID[b.ID] = &stored
+		order = append(order, b.ID)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if len(order) == 0 {
+		return []domain.Booking{}, nil
+	}
+
+	// Load all items in a single query (no N+1), then stitch them in.
+	irows, err := q.Query(ctx,
+		`SELECT booking_id, tier, quantity FROM booking_items WHERE booking_id = ANY($1)`, order)
+	if err != nil {
+		return nil, err
+	}
+	defer irows.Close()
+	for irows.Next() {
+		var bookingID, tier string
+		var quantity int
+		if err := irows.Scan(&bookingID, &tier, &quantity); err != nil {
+			return nil, err
+		}
+		if bk := byID[bookingID]; bk != nil {
+			bk.Items = append(bk.Items, domain.BookingItem{Tier: domain.Tier(tier), Quantity: quantity})
+		}
+	}
+	if err := irows.Err(); err != nil {
+		return nil, err
+	}
+
+	out := make([]domain.Booking, 0, len(order))
+	for _, id := range order {
+		out = append(out, *byID[id])
+	}
+	return out, nil
 }
