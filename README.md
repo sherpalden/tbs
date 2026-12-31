@@ -398,7 +398,7 @@ Why the three targets hold:
   worker pool, which autoscales on queue depth. The queue also absorbs spikes; a
   virtual **waiting room** can front very hot on-sales to bound the thundering
   herd.
-- **Availability (99.9x%).** Stateless app across AZs behind the regional LB (no
+- **Availability (single region ≈ 99.95%; four nines reached with multi-region, below).** Stateless app across AZs behind the regional LB (no
   in-process state → freely replaceable); Postgres primary + **synchronous
   standby** in another AZ — because the primary waits for the standby to confirm
   each commit, failover promotes the standby without losing a single confirmed
@@ -452,11 +452,17 @@ multi-region design (next) picks up from here.
 
 ## Non-Functional Design — Multi-Region (global latency + surviving region loss)
 
-Single-region multi-AZ already gives strong availability, but two requirements
-push past it: **global read latency** (p95 < 500ms for users far from the one
-region) and **surviving a whole-region outage** (an AZ standby is useless if the
-entire region is gone). Multi-region is just **N copies of the single-region
-stack**, plus a global entry layer and a data-placement scheme.
+Single-region multi-AZ already gives strong availability (~99.95%), but the
+assignment's **four-nines (99.99%) design intent** needs more — an AZ standby is
+useless if the *entire* region is gone. Two requirements push past a single
+region: **global read latency** (p95 < 500ms for users far from the one region)
+and **surviving a whole-region outage**. Multi-region is just **N copies of the
+single-region stack**, plus a global entry layer and a data-placement scheme —
+and it is the layer that **reaches four nines**: a single **AZ** failure is masked
+by the in-region synchronous standby, and a whole-**region** failure is survived
+by the others (every region serves reads, and writes continue for all events not
+homed in the dead region), so no single AZ-or-region outage takes the platform
+down.
 
 The principle that avoids distributed-write pain: **the data partitions cleanly
 by event.** An event's inventory is touched only by bookings for that event, so
