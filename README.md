@@ -404,6 +404,44 @@ Why the three targets hold:
   each commit, failover promotes the standby without losing a single confirmed
   booking. A provider outage backs up the queue instead of failing user requests.
 
+**Per-region capacity — a worked estimate.** The claim "scales for availability,
+not throughput" has arithmetic behind it, derived *per region* from the two real
+choke points — the **payment gateway rate limit** and the **DB connection pool** —
+with sample values: gateway 200 TPS, payment latency 2 s, write-primary pool 30,
+reserve tx ~8 ms, settle tx ~4 ms. Each resource's safe sustainable rate follows
+from Little's Law (`in-flight = rate × hold-time`), leaving headroom so nothing
+queues:
+
+- **Payment gateway** — raw 200 TPS; run at ~80% to avoid `429`s → **~160
+  bookings/s**.
+- **DB write primary** — each booking holds a connection for `8 ms (reserve) +
+  4 ms (settle) = 12 ms`. The settle is run by a *payment worker*, so workers draw
+  on the pool too — but only for the short settle, never across the 2 s payment
+  call. `30 / 0.012 = 2,500/s` at full pool; at 70% utilization → **~1,750
+  bookings/s**.
+- **App tier** — thousands/s on cheap goroutines; never the wall.
+
+The binding constraint is the **gateway** — safe sustained throughput **≈ 160
+bookings/s per region**, with the DB pool ~11× idle. In-flight at that operating
+point:
+
+| Stage | `rate × hold-time` | In-flight |
+| ----- | ------------------ | --------- |
+| Sync request path | 160 × 8 ms | **~1** (up to ~4 during an admitted burst) |
+| DB connections (reserve + worker settle) | 160 × 12 ms | **~2 of 30** (`ρ ≈ 0.06` → no PgBouncer wait) |
+| Payment calls / busy workers | 160 × 2 s | **~320** |
+
+Concurrency is placed deliberately: **near-zero on the request path and in the
+connection pool** (where it's expensive — blocked users, pinned connections, row
+locks) **and ~320 in the worker pool** (where it's cheap I/O-wait, holding no lock
+and no user connection). The worker pool is sized to `gateway_rate ×
+payment_latency` (≈ 320–400) and autoscales on queue depth; the queue absorbs
+demand bursts (a peak ~500/s, or a 50k flash-sale spike) and drains at the
+sustained ~160/s, with the waiting room admitting no faster than that. **Scaling
+order follows the binding constraint:** raise the gateway limit first (the DB has
+headroom to ~1,750/s); past that the write primary binds, and sharding it is
+exactly the multi-region step below.
+
 **Trade-off.** Decoupling makes the booking contract **asynchronous** — `POST`
 returns `202` + a `PENDING` booking the client polls (or is pushed) to its final
 status — and inventory is held a little longer, which is why the sweeper exists.
