@@ -2,15 +2,18 @@ package catalog
 
 import (
 	"context"
+	"time"
 
 	"github.com/sherpalden/tbs/backend/internal/domain"
+	"github.com/sherpalden/tbs/backend/internal/paging"
 	"github.com/sherpalden/tbs/backend/internal/store"
 )
 
 // Repository is the persistence contract for the catalog. Methods take a
 // store.Querier so they run on the pool or inside a transaction.
 type Repository interface {
-	ListEvents(ctx context.Context, q store.Querier) ([]domain.Event, error)
+	// Events ordered by (starts_at, id); at most limit rows after the cursor.
+	ListEvents(ctx context.Context, q store.Querier, limit int, after *paging.Cursor) ([]domain.Event, error)
 	GetEvent(ctx context.Context, q store.Querier, eventID string) (domain.Event, error)
 	TierAvailability(ctx context.Context, q store.Querier, eventID string) ([]domain.TierAvailability, error)
 }
@@ -20,11 +23,23 @@ type PostgresRepository struct{}
 
 func NewRepository() *PostgresRepository { return &PostgresRepository{} }
 
-func (PostgresRepository) ListEvents(ctx context.Context, q store.Querier) ([]domain.Event, error) {
+func (PostgresRepository) ListEvents(ctx context.Context, q store.Querier, limit int, after *paging.Cursor) ([]domain.Event, error) {
+	var afterTime *time.Time
+	var afterID string
+	if after != nil {
+		afterTime = &after.Time
+		afterID = after.ID
+	}
+	// Keyset pagination: ($2 IS NULL) selects the first page; otherwise take rows
+	// strictly after the (starts_at, id) cursor. The id tiebreaker makes the
+	// order total even when two events share a start time.
 	rows, err := q.Query(ctx,
 		`SELECT id, name, venue, starts_at, sales_deadline
 		   FROM events
-		  ORDER BY starts_at`)
+		  WHERE ($2::timestamptz IS NULL OR (starts_at, id) > ($2, $3))
+		  ORDER BY starts_at, id
+		  LIMIT $1`,
+		limit, afterTime, afterID)
 	if err != nil {
 		return nil, err
 	}

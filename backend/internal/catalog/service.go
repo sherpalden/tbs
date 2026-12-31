@@ -4,6 +4,7 @@ import (
 	"context"
 
 	"github.com/sherpalden/tbs/backend/internal/domain"
+	"github.com/sherpalden/tbs/backend/internal/paging"
 	"github.com/sherpalden/tbs/backend/internal/store"
 )
 
@@ -17,10 +18,16 @@ func NewService(s *store.Store, repo Repository) *Service {
 	return &Service{store: s, repo: repo}
 }
 
-// ListEvents returns all events.
-func (s *Service) ListEvents(ctx context.Context) ([]domain.Event, error) {
-	// Reads run directly on the pool (no transaction needed).
-	return s.repo.ListEvents(ctx, s.store.Pool)
+// ListEvents returns one page of events (ascending by start time) after the
+// given cursor. Over-fetches by one to populate Page.Next.
+func (s *Service) ListEvents(ctx context.Context, limit int, after *paging.Cursor) (paging.Page[domain.Event], error) {
+	rows, err := s.repo.ListEvents(ctx, s.store.Pool, limit+1, after)
+	if err != nil {
+		return paging.Page[domain.Event]{}, err
+	}
+	return paging.NewPage(rows, limit, func(e domain.Event) paging.Cursor {
+		return paging.Cursor{Time: e.StartsAt, ID: e.ID}
+	}), nil
 }
 
 // EventTiers returns the fixed tier catalog joined with this event's live

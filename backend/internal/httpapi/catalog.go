@@ -31,16 +31,21 @@ type tierResponse struct {
 }
 
 func (h *catalogHandler) listEvents(w http.ResponseWriter, r *http.Request) {
-	events, err := h.svc.ListEvents(r.Context())
+	after, err := parseCursor(r)
 	if err != nil {
 		writeError(w, err)
 		return
 	}
-	out := make([]eventResponse, 0, len(events))
-	for _, e := range events {
+	page, err := h.svc.ListEvents(r.Context(), parseLimit(r), after)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	out := make([]eventResponse, 0, len(page.Items))
+	for _, e := range page.Items {
 		out = append(out, toEventResponse(e))
 	}
-	writeJSON(w, http.StatusOK, out)
+	writeJSON(w, http.StatusOK, pageResponse{Items: out, NextCursor: nextToken(page.Next)})
 }
 
 func (h *catalogHandler) eventTiers(w http.ResponseWriter, r *http.Request) {

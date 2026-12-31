@@ -2,8 +2,10 @@ package booking
 
 import (
 	"context"
+	"fmt"
 
 	"github.com/sherpalden/tbs/backend/internal/domain"
+	"github.com/sherpalden/tbs/backend/internal/paging"
 	"github.com/sherpalden/tbs/backend/internal/store"
 )
 
@@ -24,8 +26,8 @@ type Repository interface {
 	Settle(ctx context.Context, q store.Querier, id string, status domain.BookingStatus, paymentRef, failureReason string) error
 	// ErrBookingNotFound if the id is unknown.
 	Get(ctx context.Context, q store.Querier, id string) (*domain.Booking, error)
-	// Newest first; empty statuses means all.
-	ListByUser(ctx context.Context, q store.Querier, userID string, statuses []domain.BookingStatus) ([]domain.Booking, error)
+	// Newest first; empty statuses means all; at most limit rows after the cursor.
+	ListByUser(ctx context.Context, q store.Querier, userID string, statuses []domain.BookingStatus, limit int, after *paging.Cursor) ([]domain.Booking, error)
 }
 
 // PostgresRepository implements Repository against Postgres.
@@ -181,8 +183,9 @@ func (PostgresRepository) Get(ctx context.Context, q store.Querier, id string) (
 	return &b, rows.Err()
 }
 
-func (PostgresRepository) ListByUser(ctx context.Context, q store.Querier, userID string, statuses []domain.BookingStatus) ([]domain.Booking, error) {
-	// Build the query: always filter by user; optionally by status.
+func (PostgresRepository) ListByUser(ctx context.Context, q store.Querier, userID string, statuses []domain.BookingStatus, limit int, after *paging.Cursor) ([]domain.Booking, error) {
+	// Build the query incrementally; $N placeholders track len(args). Always
+	// filter by user, optionally by status, optionally keyset-paginate.
 	sql := `SELECT id, event_id, user_id, status, total_cents, COALESCE(payment_ref, ''), COALESCE(failure_reason, ''), created_at
 	          FROM bookings
 	         WHERE user_id = $1`
@@ -192,10 +195,16 @@ func (PostgresRepository) ListByUser(ctx context.Context, q store.Querier, userI
 		for i, s := range statuses {
 			ss[i] = string(s)
 		}
-		sql += ` AND status = ANY($2)`
 		args = append(args, ss)
+		sql += fmt.Sprintf(` AND status = ANY($%d)`, len(args))
 	}
-	sql += ` ORDER BY created_at DESC`
+	if after != nil {
+		// Newest first, so the next page is rows strictly BEFORE the cursor.
+		args = append(args, after.Time, after.ID)
+		sql += fmt.Sprintf(` AND (created_at, id) < ($%d, $%d)`, len(args)-1, len(args))
+	}
+	args = append(args, limit)
+	sql += fmt.Sprintf(` ORDER BY created_at DESC, id DESC LIMIT $%d`, len(args))
 
 	rows, err := q.Query(ctx, sql, args...)
 	if err != nil {

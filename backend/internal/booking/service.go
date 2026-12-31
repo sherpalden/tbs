@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/sherpalden/tbs/backend/internal/domain"
+	"github.com/sherpalden/tbs/backend/internal/paging"
 	"github.com/sherpalden/tbs/backend/internal/store"
 )
 
@@ -182,9 +183,17 @@ func (s *Service) Get(ctx context.Context, id string) (*domain.Booking, error) {
 	return s.repo.Get(ctx, s.store.Pool, id)
 }
 
-// ListByUser returns a user's bookings, optionally filtered by status.
-func (s *Service) ListByUser(ctx context.Context, userID string, statuses []domain.BookingStatus) ([]domain.Booking, error) {
-	return s.repo.ListByUser(ctx, s.store.Pool, userID, statuses)
+// ListByUser returns one page of a user's bookings (newest first), optionally
+// filtered by status, after the given cursor. Over-fetches by one to populate
+// Page.Next.
+func (s *Service) ListByUser(ctx context.Context, userID string, statuses []domain.BookingStatus, limit int, after *paging.Cursor) (paging.Page[domain.Booking], error) {
+	rows, err := s.repo.ListByUser(ctx, s.store.Pool, userID, statuses, limit+1, after)
+	if err != nil {
+		return paging.Page[domain.Booking]{}, err
+	}
+	return paging.NewPage(rows, limit, func(b domain.Booking) paging.Cursor {
+		return paging.Cursor{Time: b.CreatedAt, ID: b.ID}
+	}), nil
 }
 
 // randomID generates a collision-resistant booking id.

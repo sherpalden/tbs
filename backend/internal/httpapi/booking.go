@@ -140,16 +140,21 @@ func (h *bookingHandler) list(w http.ResponseWriter, r *http.Request) {
 		writeError(w, err)
 		return
 	}
-	bookings, err := h.svc.ListByUser(r.Context(), userID, statuses)
+	after, err := parseCursor(r)
 	if err != nil {
 		writeError(w, err)
 		return
 	}
-	out := make([]bookingResponse, 0, len(bookings))
-	for i := range bookings {
-		out = append(out, toBookingResponse(&bookings[i]))
+	page, err := h.svc.ListByUser(r.Context(), userID, statuses, parseLimit(r), after)
+	if err != nil {
+		writeError(w, err)
+		return
 	}
-	writeJSON(w, http.StatusOK, out)
+	out := make([]bookingResponse, 0, len(page.Items))
+	for i := range page.Items {
+		out = append(out, toBookingResponse(&page.Items[i]))
+	}
+	writeJSON(w, http.StatusOK, pageResponse{Items: out, NextCursor: nextToken(page.Next)})
 }
 
 // parseStatusFilter maps the ?status= query value to concrete statuses.

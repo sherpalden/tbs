@@ -110,6 +110,15 @@ curl -X POST localhost:8080/api/bookings \
 bookings, newest first. `?status=` accepts `active` (default — not failed),
 `all`, `confirmed`, `pending`, or `failed`.
 
+**Pagination.** The two list endpoints (`/api/events`, `/api/bookings`) are
+**cursor-paginated**: `?limit=` (default 20, max 100) and `?cursor=` (an opaque
+token). They return an envelope `{ "items": [...], "nextCursor": "…" }`;
+`nextCursor` is absent on the last page — pass it back as `?cursor=` to fetch the
+next one. Cursors are **keyset-based** (`(timestamp, id)` — a timestamp sort key
+plus a unique id tiebreaker), so paging is stable under concurrent inserts and
+has no offset drift. The seed data includes 30+ events and a `user-demo` with 30
+bookings so this is easy to exercise.
+
 `POST /api/bookings` requires an `Idempotency-Key` header and an `X-User-Id`
 header (the mocked user). Status codes:
 `201` booked · `402` payment declined · `409` sold out · `410` sales closed ·
