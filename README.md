@@ -265,7 +265,7 @@ with its inventory still reserved — correctness over a convenient guess.
 
 The cost of that choice is a **reservation that stays held** until something
 resolves it. For this exercise we stop there intentionally; the proper resolution
-belongs to the scaled design above:
+belongs to the scaled design below (the payment workers and reservation sweeper):
 
 - A **reconciler** (or a provider webhook), keyed by the idempotency key, queries
   the gateway for the true charge status and then settles the booking —
@@ -276,24 +276,6 @@ belongs to the scaled design above:
 The mock gateway is deterministic, so the demo only exercises the clear
 approved/declined paths; the in-doubt `PENDING` case is designed for, not
 simulated.
-
-## Non-Functional Design (at scale)
-
-Targets below aren't implemented — this describes how the design reaches them for
-~1M DAU / ~50k peak concurrent.
-
-- **Availability (99.99%).** Stateless API behind a load balancer across multiple
-  AZs; Postgres primary + synchronous standby with automated failover;
-  multi-region active-passive closes the rest. No in-process state, so instances
-  are freely replaceable.
-- **Performance (booking p95 < 500ms).** The booking path is one short
-  transaction with a single indexed `UPDATE` for the whole order — no scans, no
-  long locks.
-  Availability reads are cache/replica-served (short TTL, tolerant of brief
-  staleness); writes stay on the primary. PgBouncer bounds DB concurrency.
-- **Spikes.** API tier autoscales horizontally; for very hot events a virtual
-  waiting room / queue smooths the thundering herd so the booking path sees
-  bounded concurrency. Timeouts and backpressure isolate failures.
 
 ## Trade-offs & Decisions
 
@@ -309,6 +291,13 @@ Targets below aren't implemented — this describes how the design reaches them 
 - **Shared tier catalog, per-event inventory** — tiers/prices are fixed, so
   they're a domain constant; only quantity is persisted, per `(event, tier)`.
 - **Simulated payments** keep the focus on the inventory/consistency problem.
+- **`booking_items` as a child table, not a JSONB array** — items are an
+  aggregate-internal value list: never queried or mutated on their own, and
+  carrying none of the no-oversell invariant (that lives in `event_inventory`).
+  So embedding them as a JSONB array on `bookings` would be equally valid and
+  would drop a query/join from every read. Kept relational here for per-item
+  constraints (defense-in-depth) and clarity; the multi-region "my bookings"
+  read-model projects them as a single document regardless.
 
 ## Testing
 
@@ -336,3 +325,196 @@ Two layers, matching where correctness actually lives:
 
 Comprehensive coverage is a bonus per the brief; the focus here is the critical
 concurrency invariant.
+
+## Non-Functional Design — Single Region (at scale)
+
+Targets below aren't implemented — this describes how the design scales to
+**~1M DAU / ~50k peak concurrent within one region**. Multi-region HA builds on
+this foundation and is covered separately.
+
+The architecture separates three planes that scale and fail independently —
+**reads**, **writes**, and **asynchronous payment**:
+
+```
+                      Clients (browser / SPA)
+                              │  HTTPS  (X-User-Id, Idempotency-Key)
+                              ▼
+            ┌─────────────────────────────────────────┐
+            │  CDN / Edge                              │  caches GET /events +
+            │  TLS · WAF / rate-limit                  │  availability (short TTL)
+            └─────────────────────────────────────────┘
+                              │  cache miss / all writes
+                              ▼
+            ┌─────────────────────────────────────────┐
+            │  Regional Load Balancer                  │  spreads across AZs
+            └─────────────────────────────────────────┘
+                              ▼
+            ┌─────────────────────────────────────────┐
+            │  Stateless App   (AZ-a · AZ-b · AZ-c)    │  Go net/http · autoscaled
+            └─────────────────────────────────────────┘  · behind PgBouncer
+              READ │                         │ WRITE (one short tx)
+                   ▼                         ▼
+       ┌────────────────────┐   ┌─────────────────────────────────┐
+       │  Read Replicas     │   │  Postgres Primary               │
+       │  /events,/bookings,│   │  guarded decrement (no oversell)│
+       │  availability      │   │  + PENDING booking + outbox row │
+       │  async WAL, stale- │   │  — all in ONE transaction       │
+       │  tolerant          │   └─────────────────────────────────┘
+       └────────────────────┘      │ sync repl.         ▲ settle
+                                    ▼                    │ (CONFIRMED /
+                           ┌──────────────────┐         │  FAILED+release)
+                           │ Sync Standby (AZ)│         │
+                           │ lossless failover│         │
+                           └──────────────────┘         │
+   ── asynchronous payment plane ────────────────────────────────────────
+     Primary→Outbox ─▶ Relay ─▶ Queue ─▶ Payment Workers ─▶ Payment Provider
+                                 (buffers    (autoscale on queue   (external,
+                                  the spike)  depth; charge         the slow I/O)
+                                              idempotently)
+     Reservation Sweeper (cron): expire never-settled PENDING → return inventory
+```
+
+**The decoupling that makes it scale.** Today payment is a synchronous saga step.
+At scale the slow external call is lifted off the request path: the request
+commits **one short transaction** — guarded decrement + `PENDING` booking + a
+**transactional outbox** row, all atomic — and returns `202 Accepted`. A relay
+tails the outbox and publishes a payment job to a queue; **workers** charge the
+provider idempotently and settle the booking (`CONFIRMED`, or `FAILED` + release
+the held inventory). The outbox avoids the dual-write problem — the payment job
+can't be lost or orphaned relative to the booking — and the request path makes no
+external calls at all.
+
+Why the three targets hold:
+
+- **Performance (booking p95 < 500ms).** The synchronous request is one short
+  indexed transaction (~8 ms, dominated by the WAL commit) — no scans, no long
+  locks, no payment round-trip on the hot path. Reads are edge-cached /
+  replica-served (short TTL, tolerant of brief staleness); writes stay on the
+  primary. PgBouncer bounds DB concurrency.
+- **Scale (1M DAU / 50k concurrent).** By Little's Law (in-flight =
+  arrival-rate × service-time), a peak ~500 bookings/s × ~8 ms leaves only a handful of
+  requests in flight, so the app tier scales for *availability*, not throughput.
+  The real concurrency — `payment-latency × booking-rate` — is isolated in the
+  worker pool, which autoscales on queue depth. The queue also absorbs spikes; a
+  virtual **waiting room** can front very hot on-sales to bound the thundering
+  herd.
+- **Availability (99.9x%).** Stateless app across AZs behind the regional LB (no
+  in-process state → freely replaceable); Postgres primary + **synchronous
+  standby** in another AZ — because the primary waits for the standby to confirm
+  each commit, failover promotes the standby without losing a single confirmed
+  booking. A provider outage backs up the queue instead of failing user requests.
+
+**Trade-off.** Decoupling makes the booking contract **asynchronous** — `POST`
+returns `202` + a `PENDING` booking the client polls (or is pushed) to its final
+status — and inventory is held a little longer, which is why the sweeper exists.
+
+**Remaining ceiling.** The single write primary is the one component a single
+region can't scale horizontally — deliberately, because that is exactly what the
+multi-region design (next) picks up from here.
+
+## Non-Functional Design — Multi-Region (global latency + surviving region loss)
+
+Single-region multi-AZ already gives strong availability, but two requirements
+push past it: **global read latency** (p95 < 500ms for users far from the one
+region) and **surviving a whole-region outage** (an AZ standby is useless if the
+entire region is gone). Multi-region is just **N copies of the single-region
+stack**, plus a global entry layer and a data-placement scheme.
+
+The principle that avoids distributed-write pain: **the data partitions cleanly
+by event.** An event's inventory is touched only by bookings for that event, so
+each event gets a **home region** (from its venue's country → region map), and
+that region is the single writer for its inventory and bookings. No two regions
+ever write the same row → no oversell, and no cross-region consensus on the hot
+path.
+
+```
+                   Global entry — anycast / GeoDNS
+      reads → nearest region   ·   writes → event's HOME region
+        │                          │                          │
+        ▼                          ▼                          ▼
+   ┌─────────────┐        ┌─────────────┐        ┌─────────────┐
+   │  Region EU  │        │  Region AP  │        │  Region US  │
+   │ full single-│        │ full single-│        │ full single-│
+   │ region stack│        │ region stack│        │ region stack│
+   ├─────────────┤        ├─────────────┤        ├─────────────┤
+   │ PRIMARY: EU │        │ PRIMARY: AP │        │ PRIMARY: US │
+   │ + sync      │        │ + sync      │        │ + sync      │
+   │   standby   │        │   standby   │        │   standby   │
+   │ replica AP  │        │ replica EU  │        │ replica EU  │
+   │ replica US  │        │ replica US  │        │ replica AP  │
+   └─────────────┘        └─────────────┘        └─────────────┘
+         └─── async cross-region replication (read-only, small lag) ───┘
+
+   intra-region primary↔standby = synchronous   (lossless failover)
+   cross-region replicas        = asynchronous  (small lag, read-only)
+
+   Write      : SG user → London (EU) event → nearest app (AP) forwards → EU
+   Read       : served from the nearest region's local replicas (any shard)
+   My bookings: CDC streams every shard → global user_id-keyed read-model
+   Catalog    : one global events primary, replicated read-only to all regions
+```
+
+**Three data classes, placed differently:**
+
+| Data | Placement | Why |
+| ---- | --------- | --- |
+| Event catalog (name, venue, deadline, `home_region`) | one global primary, replicated read-only everywhere | tiny write volume; must be globally consistent and readable |
+| Inventory + bookings (hot, contended) | sharded by event home region; **one writer per shard** | single-writer correctness per event |
+| "My bookings" read-model | global, CDC-fed, keyed by `user_id` | resolves the cross-shard scatter-gather (below) |
+
+**Routing — reads by proximity, writes by data-home.** Reads (`/events`,
+availability, `/bookings`) go to the user's **nearest region**, served from local
+replicas — the global read-latency win. Writes (`POST /bookings`) must reach the
+event's **home-region primary**: the nearest region terminates TLS, then forwards
+the write to the home region if it isn't local. Example: a Singapore user booking
+a London (EU) event browses from AP replicas, but the booking is forwarded AP → EU
+and runs the normal single-region write path there. That write pays one
+cross-region round trip — unavoidable, since a shared inventory row has exactly
+one home. It only costs when buyer and event sit in different regions, which for
+concerts is the minority (locals buy local events) — an explicit assumption the
+design rests on.
+
+**Cross-region replication is asynchronous.** Within a region the primary↔standby
+link is synchronous (lossless, as above); across regions it is **asynchronous** —
+you can't wait for an ocean-crossing acknowledgment on every commit without
+blowing the latency budget. So cross-region replicas lag by a small window and are
+read-only. That lag is the price of fast writes, and it has one consequence worth
+stating plainly: **cross-region failover is not lossless.**
+
+**"My bookings" across shards.** Because a booking is co-located with its event's
+inventory, one user's bookings are scattered across every region whose events they
+booked. Rather than fan out and merge on each request, a **CDC (change-data-
+capture) stream** projects every region's bookings into a global, `user_id`-keyed
+**read-model**, so "my bookings" stays one local, keyset-paginated read. Cost:
+it's eventually consistent — a fresh booking appears after a short lag.
+
+**Surviving a region outage (the sharp edge).** A region is the *only* writer for
+its events, so losing all of (say) EU means EU events can't be booked until
+something resolves it. Two options, and the choice reflects the project's
+"correctness over a convenient guess" philosophy:
+
+- **Default — graceful degradation:** EU events stay fully **browsable** from
+  replicas in surviving regions, but booking them returns "temporarily
+  unavailable" until EU recovers. **Zero data loss**, and the blast radius is just
+  one region's events — every other region's events and all reads stay up.
+- **Operator-triggered promotion (DR):** for a prolonged outage, an operator
+  promotes EU's async replica (held in another region) to primary. Booking
+  resumes, at the cost of possibly losing the last few seconds of EU writes (the
+  async-replication window) and requiring the dead region to be **fenced** so it
+  can't return as a second writer (split-brain → double-selling).
+
+Automatic promotion is deliberately avoided: silently promoting an async replica
+can lose or double-sell confirmed bookings, so for a never-double-sell system that
+failover is a conscious trade, not a reflex.
+
+**The honest trade-offs:**
+
+- **Cross-region failover can lose a few seconds of writes** — the direct cost of
+  async replication; you can't make it lossless without taxing every write with a
+  cross-region commit.
+- **Cross-region writes pay the round trip** — mitigated, not removed, by
+  home-region sharding; rests on the locals-buy-local assumption.
+- **"My bookings" is eventually consistent** — read-model lag.
+- **Operational weight** — N full stacks, CDC pipelines, shard-aware write
+  routing, fencing. Multi-region is a real cost, justified here only by the
+  global-latency and survive-region-loss requirements that drove us to it.
