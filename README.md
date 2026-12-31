@@ -303,13 +303,27 @@ Targets below aren't implemented — this describes how the design reaches them 
 
 ## Testing
 
-Automated Go tests aren't included yet (comprehensive testing is a bonus per the
-brief). The concurrency invariant has instead been verified by driving the live
-API with concurrent-request scripts — firing many simultaneous bookings at a tier
-whose capacity is smaller than demand and confirming total sold never exceeds
-inventory, plus checks that idempotency holds (same user + key → one booking) and
-that a declined payment releases its reserved inventory.
+```bash
+cd backend
+go test ./...                    # fast domain unit tests, no infrastructure
 
-The intended next step is to land these as `go test` cases: a concurrency test
-over the guarded decrement, unit tests for the `domain.NewBooking` invariants, and
-the idempotency race.
+# plus the DB-backed concurrency + idempotency tests (need Postgres running):
+TEST_DATABASE_URL="postgres://postgres:postgres@localhost:5432/tbs?sslmode=disable" \
+  go test ./...
+```
+
+Two layers, matching where correctness actually lives:
+
+- **Domain unit tests** (`internal/domain`) — pure and fast, no infrastructure:
+  the `NewBooking` invariants (quantity, duplicate tiers, per-order cap, missing
+  user), price totals, tier parsing, and sales-deadline logic.
+- **Integration tests** (`internal/booking`) — the no-double-booking and
+  idempotency guarantees live in Postgres (row locks + the guarded decrement), so
+  a mock can't prove them; these run against a real database. They fire many
+  concurrent bookings at a tier with less capacity than demand and assert exactly
+  capacity succeed (never oversold), and that concurrent requests with the same
+  user + key create exactly one booking. They **skip automatically** when
+  `TEST_DATABASE_URL` is unset, so `go test ./...` stays green without Docker.
+
+Comprehensive coverage is a bonus per the brief; the focus here is the critical
+concurrency invariant.
