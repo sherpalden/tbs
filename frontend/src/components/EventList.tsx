@@ -3,7 +3,9 @@ import { EventCard } from './EventCard'
 import { Loading, ErrorNote, EmptyNote } from './Feedback'
 
 export function EventList({ onSelect }: { onSelect: (eventId: string) => void }) {
-  const { data: events, isLoading, error } = useEvents()
+  const { data, isLoading, error, fetchNextPage, hasNextPage, isFetchingNextPage } =
+    useEvents()
+  const events = data?.pages.flatMap((p) => p.items) ?? []
 
   return (
     <section>
@@ -14,14 +16,28 @@ export function EventList({ onSelect }: { onSelect: (eventId: string) => void })
 
       {isLoading && <Loading />}
       {error && <ErrorNote message={(error as Error).message} />}
-      {events && events.length === 0 && <EmptyNote message="No events available." />}
+      {!isLoading && !error && events.length === 0 && <EmptyNote message="No events available." />}
 
-      {events && events.length > 0 && (
-        <div className="event-grid">
-          {events.map((event) => (
-            <EventCard key={event.id} event={event} onSelect={() => onSelect(event.id)} />
-          ))}
-        </div>
+      {events.length > 0 && (
+        <>
+          <div className="event-grid">
+            {events.map((event) => (
+              <EventCard key={event.id} event={event} onSelect={() => onSelect(event.id)} />
+            ))}
+          </div>
+          {hasNextPage && (
+            <div className="load-more">
+              <button
+                type="button"
+                className="btn btn--ghost"
+                onClick={() => fetchNextPage()}
+                disabled={isFetchingNextPage}
+              >
+                {isFetchingNextPage ? 'Loading…' : 'Load more'}
+              </button>
+            </div>
+          )}
+        </>
       )}
     </section>
   )

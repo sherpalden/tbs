@@ -8,7 +8,11 @@ export interface MockUser {
 // Preset mocked users. Switching between them lets you place bookings as two
 // distinct people — the brief's "two users must not book the same ticket"
 // scenario, made demonstrable. No auth/user management is involved.
+//
+// "Demo" (user-demo) is the identity the seed data attributes its 30 bookings
+// to, and is the default so the "My bookings" view is populated out of the box.
 export const MOCK_USERS: MockUser[] = [
+  { id: 'user-demo', name: 'Demo' },
   { id: 'user-ava', name: 'Ava' },
   { id: 'user-ben', name: 'Ben' },
   { id: 'user-cleo', name: 'Cleo' },

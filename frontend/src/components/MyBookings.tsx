@@ -9,9 +9,13 @@ export function MyBookings() {
   const { user } = useUser()
   const [filter, setFilter] = useState<BookingFilter>('active')
 
-  const { data: bookings, isLoading, error } = useMyBookings(filter)
+  const { data, isLoading, error, fetchNextPage, hasNextPage, isFetchingNextPage } =
+    useMyBookings(filter)
+  const bookings = data?.pages.flatMap((p) => p.items) ?? []
+
   const { data: events } = useEvents()
-  const eventName = (id: string) => events?.find((e) => e.id === id)?.name ?? id
+  const eventName = (id: string) =>
+    events?.pages.flatMap((p) => p.items).find((e) => e.id === id)?.name ?? id
 
   return (
     <section>
@@ -40,21 +44,35 @@ export function MyBookings() {
 
       {isLoading && <Loading />}
       {error && <ErrorNote message={(error as Error).message} />}
-      {bookings && bookings.length === 0 && (
+      {!isLoading && !error && bookings.length === 0 && (
         <EmptyNote
           message={filter === 'active' ? 'No active bookings yet.' : 'No bookings yet.'}
         />
       )}
-      {bookings && bookings.length > 0 && (
-        <div className="booking-list">
-          {bookings.map((booking) => (
-            <BookingCard
-              key={booking.id}
-              booking={booking}
-              eventName={eventName(booking.eventId)}
-            />
-          ))}
-        </div>
+      {bookings.length > 0 && (
+        <>
+          <div className="booking-list">
+            {bookings.map((booking) => (
+              <BookingCard
+                key={booking.id}
+                booking={booking}
+                eventName={eventName(booking.eventId)}
+              />
+            ))}
+          </div>
+          {hasNextPage && (
+            <div className="load-more">
+              <button
+                type="button"
+                className="btn btn--ghost"
+                onClick={() => fetchNextPage()}
+                disabled={isFetchingNextPage}
+              >
+                {isFetchingNextPage ? 'Loading…' : 'Load more'}
+              </button>
+            </div>
+          )}
+        </>
       )}
     </section>
   )

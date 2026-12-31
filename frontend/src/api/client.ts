@@ -3,8 +3,19 @@ import type {
   BookingFilter,
   BookRequest,
   EventSummary,
+  Page,
   TierAvailability,
 } from './types'
+
+// query builds a querystring, dropping empty/undefined params.
+function query(params: Record<string, string | number | undefined>): string {
+  const u = new URLSearchParams()
+  for (const [k, v] of Object.entries(params)) {
+    if (v !== undefined && v !== '') u.set(k, String(v))
+  }
+  const s = u.toString()
+  return s ? `?${s}` : ''
+}
 
 // ApiError carries the HTTP status so the UI can tell a sold-out (409) apart
 // from a validation error (400) if it wants to.
@@ -32,15 +43,16 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 }
 
 export const api = {
-  listEvents: () => request<EventSummary[]>('/events'),
+  listEvents: (cursor?: string, limit = 20) =>
+    request<Page<EventSummary>>(`/events${query({ cursor, limit })}`),
 
   eventTiers: (eventId: string) => request<TierAvailability[]>(`/events/${eventId}/tiers`),
 
   getBooking: (id: string) => request<Booking>(`/bookings/${id}`),
 
   // The current user's bookings; the backend reads X-User-Id as the principal.
-  listBookings: (userId: string, filter: BookingFilter = 'active') =>
-    request<Booking[]>(`/bookings?status=${filter}`, {
+  listBookings: (userId: string, filter: BookingFilter = 'active', cursor?: string, limit = 20) =>
+    request<Page<Booking>>(`/bookings${query({ status: filter, cursor, limit })}`, {
       headers: { 'X-User-Id': userId },
     }),
 

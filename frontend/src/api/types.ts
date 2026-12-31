@@ -41,6 +41,13 @@ export interface Booking {
 // not failed); "all" includes failed attempts.
 export type BookingFilter = 'active' | 'all'
 
+// Page is the cursor-paginated list envelope. nextCursor is absent on the last
+// page.
+export interface Page<T> {
+  items: T[]
+  nextCursor?: string
+}
+
 export interface BookRequest {
   eventId: string
   items: BookingItem[]

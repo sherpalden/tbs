@@ -9,7 +9,7 @@ import { Loading, ErrorNote } from './Feedback'
 export function EventDetail({ eventId, onBack }: { eventId: string; onBack: () => void }) {
   // The event summary is already cached from the list view — reuse it.
   const { data: events } = useEvents()
-  const event = events?.find((e) => e.id === eventId)
+  const event = events?.pages.flatMap((p) => p.items).find((e) => e.id === eventId)
 
   const { data: tiers, isLoading, error } = useTiers(eventId)
   const book = useBook(eventId)
